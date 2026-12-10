@@ -669,6 +669,7 @@ mod tests {
             RequestContext::new(cancellation.clone(), None, 16, Arc::new(Mutex::new(vec![])))
                 .unwrap();
         ToolContext {
+            agent_id: "agent-skill-test".into(),
             original_question: None,
             call_id: "skill-test".into(),
             cancellation,

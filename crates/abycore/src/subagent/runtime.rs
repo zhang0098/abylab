@@ -76,6 +76,25 @@ impl AgentHooks for ChildHooks {
             }
         })
     }
+
+    fn authorize_for<'a>(
+        &'a self,
+        agent_id: &'a str,
+        call: PendingCall,
+    ) -> BoxFuture<'a, Result<ToolDecision>> {
+        Box::pin(async move {
+            if let Some(parent) = &self.parent {
+                let decision = parent.authorize_for(agent_id, call.clone()).await?;
+                if matches!(decision, ToolDecision::Deny(_)) {
+                    return Ok(decision);
+                }
+            }
+            match &self.own {
+                Some(hooks) => hooks.authorize_for(agent_id, call).await,
+                None => Ok(ToolDecision::Allow),
+            }
+        })
+    }
 }
 
 pub(super) fn launch(

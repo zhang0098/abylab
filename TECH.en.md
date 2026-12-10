@@ -563,6 +563,31 @@ permission preset, turn budgets and compaction policy. Only the reader differs.
   scripted provider and runs the real binary to assert stdout carries only the
   answer, the exit codes, and `--session-id` continuation.
 
+## Terminal Program Status Protocol (OSC 7501)
+
+`abylab` (both the TUI and `abylab ask`) implements the Program Status Protocol
+(OSC 7501 rev 0.4) with `app=abylab`, emitting structured status reports without
+feature-detection queries so supporting terminals (such as Rex) can drive tab
+spinners, blocked badges, completion indicators, or automation hooks:
+
+- **TUI**: reports `idle`, `working` (with active tool / plan item and
+  `todo_write` `progress` percentage), `blocked` (`kind=auth` when unauthenticated,
+  `kind=permission` for tool approvals, `kind=question` for user questions),
+  `done`, and `error`. User interrupts report `idle`; returning focus or pressing
+  a key acknowledges `done`/`error` back to `idle`; normal exit and panics emit
+  `state=clear`.
+- **Subagent child records**: each subagent reports on a spec-compliant
+  hierarchical `id` (`parent/child`, shortening 38-byte `agent-*` ids within the
+  32-byte segment cap). Permission asks and user questions initiated by a
+  subagent are attributed directly to that child's record; finished child records
+  are cleared when the parent turn settles or the session switches.
+- **`abylab ask`**: writes OSC 7501 to `stderr` only when `stderr` is a TTY
+  (keeping `stdout` pure for redirection), leaving `done` / `error` behind on
+  exit.
+- **Compatibility & opt-out**: disabled automatically on non-TTY outputs and
+  `TERM=dumb`, wrapped in tmux DCS passthrough when `TMUX` is set, and
+  explicitly toggleable off with `ABY_PROGRAM_STATUS=0`.
+
 ## Packaging and releases
 
 Linux ships one kind of asset: a single musl static binary per architecture

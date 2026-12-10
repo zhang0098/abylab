@@ -58,6 +58,16 @@ pub trait AgentHooks: Send + Sync {
         Box::pin(async { Ok(ToolDecision::Allow) })
     }
 
+    /// Authorize a tool call on behalf of `agent_id`. Defaults to [`Self::authorize`],
+    /// preserving compatibility for hooks that do not distinguish parent vs child callers.
+    fn authorize_for<'a>(
+        &'a self,
+        _agent_id: &'a str,
+        call: PendingCall,
+    ) -> BoxFuture<'a, Result<ToolDecision>> {
+        self.authorize(call)
+    }
+
     /// Asked at every request boundary, before the request is built, with the
     /// live measurement and every safe cut. Returning `Some` asks the SDK to
     /// apply that change to the model-visible view; `None` sends the request

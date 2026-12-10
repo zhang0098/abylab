@@ -17,11 +17,18 @@ struct Request {
 
 pub(crate) struct AskUserQuestionTool {
     sink: Arc<dyn Fn(Event) + Send + Sync>,
+    resolve_session: Arc<dyn Fn(&str) -> String + Send + Sync>,
 }
 
 impl AskUserQuestionTool {
-    pub fn new(sink: Arc<dyn Fn(Event) + Send + Sync>) -> Self {
-        Self { sink }
+    pub fn new(
+        sink: Arc<dyn Fn(Event) + Send + Sync>,
+        resolve_session: Arc<dyn Fn(&str) -> String + Send + Sync>,
+    ) -> Self {
+        Self {
+            sink,
+            resolve_session,
+        }
     }
 
     fn parse(arguments: Value) -> Result<Request, ToolError> {
@@ -64,11 +71,12 @@ impl AskUserQuestionTool {
         Ok(request)
     }
 
-    async fn ask(&self, request: Request) -> Result<ToolOutput, ToolError> {
+    async fn ask(&self, session: String, request: Request) -> Result<ToolOutput, ToolError> {
         let mut answers = Vec::with_capacity(request.questions.len());
         for question in request.questions {
             let (tx, rx) = oneshot::channel();
             (self.sink)(Event::UserQuestion {
+                session: session.clone(),
                 question: question.clone(),
                 reply: tx,
             });
@@ -157,10 +165,11 @@ impl Tool for AskUserQuestionTool {
         Self::parse(arguments.clone()).map(|_| ())
     }
 
-    fn execute<'a>(&'a self, arguments: Value, _context: ToolContext) -> ToolFuture<'a> {
+    fn execute<'a>(&'a self, arguments: Value, context: ToolContext) -> ToolFuture<'a> {
         Box::pin(async move {
             let request = Self::parse(arguments)?;
-            self.ask(request).await
+            let session = (self.resolve_session)(&context.agent_id);
+            self.ask(session, request).await
         })
     }
 }
@@ -187,15 +196,22 @@ mod tests {
     #[tokio::test]
     async fn answer_returns_to_the_model_and_cancel_is_an_error() {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let tool = AskUserQuestionTool::new(Arc::new(move |event| {
-            tx.send(event).unwrap();
-        }));
+        let tool = AskUserQuestionTool::new(
+            Arc::new(move |event| {
+                tx.send(event).unwrap();
+            }),
+            Arc::new(|agent_id| agent_id.to_string()),
+        );
         let input = json!({"questions":[{"id":"go","question":"Go?","options":[{"label":"Yes"},{"label":"No"}]}]});
-        let run = tool.ask(AskUserQuestionTool::parse(input.clone()).unwrap());
+        let run = tool.ask(
+            "s-root".into(),
+            AskUserQuestionTool::parse(input.clone()).unwrap(),
+        );
         let respond = async {
-            let Event::UserQuestion { reply, .. } = rx.recv().await.unwrap() else {
+            let Event::UserQuestion { session, reply, .. } = rx.recv().await.unwrap() else {
                 panic!("wrong event")
             };
+            assert_eq!(session, "s-root");
             reply
                 .send(Some(UserQuestionReply {
                     selected: vec!["Yes".into()],
@@ -209,7 +225,7 @@ mod tests {
             json!({"answers":[{"id":"go","selected":["Yes"]}]})
         );
 
-        let run = tool.ask(AskUserQuestionTool::parse(input).unwrap());
+        let run = tool.ask("s-root".into(), AskUserQuestionTool::parse(input).unwrap());
         let cancel = async {
             let Event::UserQuestion { reply, .. } = rx.recv().await.unwrap() else {
                 panic!("wrong event")
@@ -223,19 +239,28 @@ mod tests {
     #[tokio::test]
     async fn several_questions_wait_for_each_answer_in_order() {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let tool = AskUserQuestionTool::new(Arc::new(move |event| {
-            tx.send(event).unwrap();
-        }));
+        let tool = AskUserQuestionTool::new(
+            Arc::new(move |event| {
+                tx.send(event).unwrap();
+            }),
+            Arc::new(|agent_id| agent_id.to_string()),
+        );
         let request = AskUserQuestionTool::parse(json!({"questions":[
             {"id":"first","question":"Continue?","options":[{"label":"Yes"},{"label":"No"}]},
             {"id":"second","question":"Why?"}
         ]}))
         .unwrap();
-        let run = tool.ask(request);
+        let run = tool.ask("agent-child-1".into(), request);
         let respond = async {
-            let Event::UserQuestion { question, reply } = rx.recv().await.unwrap() else {
+            let Event::UserQuestion {
+                session,
+                question,
+                reply,
+            } = rx.recv().await.unwrap()
+            else {
                 panic!("wrong event")
             };
+            assert_eq!(session, "agent-child-1");
             assert_eq!(question.id, "first");
             assert!(
                 rx.try_recv().is_err(),
@@ -247,9 +272,15 @@ mod tests {
                     custom: None,
                 }))
                 .unwrap();
-            let Event::UserQuestion { question, reply } = rx.recv().await.unwrap() else {
+            let Event::UserQuestion {
+                session,
+                question,
+                reply,
+            } = rx.recv().await.unwrap()
+            else {
                 panic!("wrong event")
             };
+            assert_eq!(session, "agent-child-1");
             assert_eq!(question.id, "second");
             reply
                 .send(Some(UserQuestionReply {

@@ -12,11 +12,14 @@
 //! model question is declined, leaving the agent to pick its own reading and
 //! say so rather than inventing a choice the user never made.
 
+use std::io::{self, Write};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::time::Duration;
 
 use abylab_backend::{Cmd, CtlEvent, Event, PermissionReply, TurnStatus, UiEvent};
 
+use crate::locale::{Locale, UiSettings};
+use crate::program_status::{ProgramState, StatusEmitter, StatusReport};
 use crate::runtime::RuntimeConfig;
 
 /// How long a wait with nothing to do lasts before the driver is checked
@@ -36,16 +39,29 @@ pub fn run(
     limits: abylab_backend::TurnLimits,
     compaction: Option<abylab_backend::CompactionConfig>,
 ) -> anyhow::Result<()> {
+    let locale = UiSettings::load(&cfg.home).language;
+    let mut emitter = StatusEmitter::for_stderr();
+    let mut stderr = io::stderr();
+
     // Refused here, before a session is opened: the driver says the same thing,
     // but its line arrives as a failed turn, and the fix is a login rather than
     // a retry — the two ways to supply a key belong in the first line the
     // caller sees.
     if !cfg.has_credentials() {
+        let _ = emitter.emit_root(
+            StatusReport::root(ProgramState::Error)
+                .with_msg(locale.tr("No API key configured", "未配置 API Key")),
+            &mut stderr,
+        );
         anyhow::bail!(
             "no API key — run abylab once and /login <apikey>, or pass --api-key <key> \
              for this run (get a key at https://platform.deepseek.com/)"
         );
     }
+    let _ = emitter.emit_root(
+        StatusReport::root(ProgramState::Working).with_msg(question),
+        &mut stderr,
+    );
     let (tx, rx) = mpsc::channel::<Event>();
     let handle = abylab_backend::driver::spawn(
         crate::controller::driver_config(cfg, session_id, limits, compaction),
@@ -55,17 +71,24 @@ pub fn run(
             let _ = tx.send(event);
         },
     )
-    .map_err(anyhow::Error::msg)?;
+    .map_err(|err| {
+        let _ = emitter.emit_root(
+            StatusReport::root(ProgramState::Error).with_msg(&err),
+            &mut stderr,
+        );
+        anyhow::Error::msg(err)
+    })?;
     handle.send(Cmd::PromptForSession {
         session_id: session_id.to_string(),
         text: question.to_string(),
     });
 
-    let mut turn = Turn::new(session_id);
-    let ending = turn.wait(&rx);
+    let mut turn = Turn::new_with_context(session_id, locale, question);
+    let ending = turn.wait_with_status(&rx, &mut emitter, &mut stderr);
     // Stop the turn (there is none left to stop, but the driver's own loop is
     // still holding the session writer) before the answer goes out.
     handle.shutdown();
+    turn.emit_ending(ending, &mut emitter, &mut stderr);
     finish(&turn, ending)
 }
 
@@ -81,27 +104,55 @@ struct Turn {
     at_message_start: bool,
     /// The driver's own words for a failure, when it had any.
     failure: Option<String>,
+    locale: Locale,
+    question: String,
+    active_tool: Option<String>,
+    plan_progress: Option<u8>,
+    plan_active: Option<String>,
 }
 
 impl Turn {
+    #[cfg(test)]
     fn new(session: &str) -> Self {
+        Self::new_with_context(session, Locale::En, "")
+    }
+
+    fn new_with_context(session: &str, locale: Locale, question: &str) -> Self {
         Self {
             answer: String::new(),
             session: session.into(),
             turn_id: None,
             at_message_start: true,
             failure: None,
+            locale,
+            question: question.into(),
+            active_tool: None,
+            plan_progress: None,
+            plan_active: None,
         }
     }
 
     /// Wait for the turn to end, serving what nobody is here to serve.
+    #[cfg(test)]
     fn wait(&mut self, rx: &Receiver<Event>) -> Ending {
+        let mut emitter = StatusEmitter::new(false, false);
+        let mut sink = io::sink();
+        self.wait_with_status(rx, &mut emitter, &mut sink)
+    }
+
+    fn wait_with_status(
+        &mut self,
+        rx: &Receiver<Event>,
+        emitter: &mut StatusEmitter,
+        out: &mut impl Write,
+    ) -> Ending {
         loop {
             match rx.recv_timeout(POLL) {
                 Ok(event) => {
                     if let Some(ending) = self.observe(event) {
                         break ending;
                     }
+                    let _ = emitter.emit_root(self.working_report(), out);
                 }
                 Err(RecvTimeoutError::Timeout) => continue,
                 // The driver's thread is gone: no answer is coming, and the
@@ -113,6 +164,36 @@ impl Turn {
                 }
             }
         }
+    }
+
+    fn working_report(&self) -> StatusReport {
+        let msg = self
+            .active_tool
+            .clone()
+            .or_else(|| self.plan_active.clone())
+            .or_else(|| (!self.question.trim().is_empty()).then(|| self.question.clone()))
+            .unwrap_or_else(|| self.locale.tr("Working", "处理中").into());
+        StatusReport::root(ProgramState::Working)
+            .with_progress(self.plan_progress)
+            .with_msg(msg)
+    }
+
+    fn emit_ending(&self, ending: Ending, emitter: &mut StatusEmitter, out: &mut impl Write) {
+        let report = match ending {
+            Ending::Answered => StatusReport::root(ProgramState::Done)
+                .with_msg(self.locale.tr("Completed", "已完成")),
+            Ending::Interrupted => StatusReport::root(ProgramState::Idle),
+            Ending::Truncated => StatusReport::root(ProgramState::Error).with_msg(
+                self.locale
+                    .tr("Reached output token limit", "输出达到长度上限"),
+            ),
+            Ending::Failed => StatusReport::root(ProgramState::Error).with_msg(
+                self.failure
+                    .as_deref()
+                    .unwrap_or(self.locale.tr("Turn failed", "回合失败")),
+            ),
+        };
+        let _ = emitter.emit_root(report, out);
     }
 
     /// One driver event; `Some(ending)` once the turn is over.
@@ -141,6 +222,46 @@ impl Turn {
                     self.at_message_start = false;
                 }
                 self.answer.push_str(&text);
+                None
+            }
+            Event::Ui(UiEvent::ToolCall {
+                name, arguments, ..
+            }) => {
+                let title = crate::transcript::tool_title(&name, &arguments);
+                self.active_tool = Some(if title.trim().is_empty() {
+                    name
+                } else {
+                    format!("{name} · {}", title.trim())
+                });
+                None
+            }
+            Event::Ui(UiEvent::ToolStarted { name, .. }) => {
+                if self.active_tool.is_none() {
+                    self.active_tool = Some(name);
+                }
+                None
+            }
+            Event::Ui(UiEvent::ToolResult { .. }) => {
+                self.active_tool = None;
+                None
+            }
+            Event::Ui(UiEvent::Plan {
+                completed,
+                total,
+                active,
+                summary,
+                ..
+            }) => {
+                if summary.is_empty() || total == 0 {
+                    self.plan_progress = None;
+                    self.plan_active = None;
+                } else {
+                    self.plan_progress =
+                        Some(((completed.saturating_mul(100)) / total).min(100) as u8);
+                    self.plan_active = active
+                        .filter(|s| !s.trim().is_empty())
+                        .map(|task| format!("{completed}/{total} · {}", task.trim()));
+                }
                 None
             }
             // Every step's stream ends here — a tool-only step says nothing,
@@ -346,6 +467,7 @@ mod tests {
         let mut turn = Turn::new("s");
         assert_eq!(
             turn.observe(Event::PermissionAsk {
+                session: "s".into(),
                 title: "allow bash?".into(),
                 options: vec![
                     AskOption {
@@ -373,6 +495,7 @@ mod tests {
         // still bounds what the tool may do, and inventing consent is worse.
         let (deny_tx, mut deny_rx) = tokio::sync::oneshot::channel();
         turn.observe(Event::PermissionAsk {
+            session: "s".into(),
             title: "allow something?".into(),
             options: vec![AskOption {
                 option_id: "reject".into(),
@@ -388,6 +511,7 @@ mod tests {
 
         let (ask_tx, mut ask_rx) = tokio::sync::oneshot::channel();
         turn.observe(Event::UserQuestion {
+            session: "s".into(),
             question: UserQuestion {
                 id: "q1".into(),
                 question: "which one?".into(),
@@ -460,6 +584,42 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("checkpoint device unavailable"));
+        drop(tx);
+    }
+
+    #[test]
+    fn headless_ask_emits_osc_7501_working_progress_and_terminal_outcomes() {
+        let (tx, rx) = mpsc::channel();
+        tx.send(Event::Ui(UiEvent::Plan {
+            session: "s".into(),
+            summary: "1/2".into(),
+            todos: vec![],
+            active: Some("Check logs".into()),
+            active_extra: 0,
+            completed: 1,
+            total: 2,
+        }))
+        .unwrap();
+        tx.send(Event::Ui(UiEvent::ToolCall {
+            session: "s".into(),
+            call_id: "c1".into(),
+            name: "read".into(),
+            arguments: r#"{"file_path":"src/main.rs"}"#.into(),
+        }))
+        .unwrap();
+        tx.send(delta("s", "all clear")).unwrap();
+        tx.send(turn_end("s", TurnStatus::Completed)).unwrap();
+
+        let mut emitter = StatusEmitter::new(true, false);
+        let mut wire = Vec::new();
+        let mut turn = Turn::new_with_context("s", Locale::En, "check repo");
+        let ending = turn.wait_with_status(&rx, &mut emitter, &mut wire);
+        turn.emit_ending(ending, &mut emitter, &mut wire);
+
+        let text = String::from_utf8(wire).unwrap();
+        assert!(text.contains("\x1b]7501;state=working:app=abylab:progress=50:msg="));
+        assert!(text.contains("\x1b]7501;state=done:app=abylab:msg="));
+        assert!(!text.contains("state=clear"));
         drop(tx);
     }
 }

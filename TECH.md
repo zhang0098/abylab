@@ -423,6 +423,24 @@ TUI 还开着没有意义；也没有单独的 `/reset` —— 清数据就是�
   `crates/abylab-tui/tests/ask_cli.rs` 起一个脚本化的 provider、跑真的二进制，断言 stdout
   只有答案、退出码和 `--session-id` 的接续。
 
+## 终端程序状态协议（OSC 7501）
+
+`abylab`（TUI 与 `abylab ask`）支持 Rex 提出的 Program Status Protocol（OSC 7501 rev 0.4），
+无需探测终端能力即可盲发结构化状态（`app=abylab`），由支持该协议的终端自行呈现标签页徽标、
+进度条、阻塞提示或事件回调：
+
+- **TUI**：实时上报 `idle`、`working`（含当前工具 / 计划任务与 `todo_write` 百分比 `progress`）、
+  `blocked`（未 `/login` 时报 `kind=auth`，工具审批报 `kind=permission`，模型反问报 `kind=question`）、
+  `done`、`error`；用户中断（`Esc`）上报 `idle`；切回终端焦点或按键后 `done`/`error` 回落为 `idle`；
+  退出或 panic 时通过 `state=clear` 清理全部记录。
+- **子代理层级记录**：每个子代理按层级路径 `id`（`parent/child`，自动压缩超长段至规范 32 字节上限内）
+  独立上报 `working` / `blocked` / `done` / `error`，子代理触发的权限审批和反问精确归属到对应子代理记录，
+  父回合结算或会话切换时清理已结束的子记录。
+- **`abylab ask`**：仅在 `stderr` 为 TTY 时写入 `stderr`（永不污染 `stdout` 管道输出），
+  退出前上报 `done` / `error` 且不清屏记录，便于终端在命令结束后保留提醒。
+- **兼容性与开关**：非 TTY 与 `TERM=dumb` 自动关闭；在 `tmux` 内自动使用 DCS passthrough 封装；
+  设置 `ABY_PROGRAM_STATUS=0` 可显式关闭。
+
 ## 构建与发布
 
 Linux 只发一种包：musl 静态链接的单一二进制（`x86_64`、`aarch64` 各一个），

@@ -1270,7 +1270,7 @@ impl Agent {
                     Err(message) => ToolOutput::error(message),
                     Ok((tool, arguments)) => {
                         let decision = match &self.hooks {
-                            Some(hooks) => context.wait(hooks.authorize(call.clone())).await??,
+                            Some(hooks) => context.wait(hooks.authorize_for(&self.id, call.clone())).await??,
                             None => ToolDecision::Allow,
                         };
                         match decision {
@@ -1295,7 +1295,7 @@ impl Agent {
                                     tokio::time::Instant::now() + crate::NO_DEADLINE,
                                     |budget| tokio::time::Instant::now() + budget,
                                 );
-                                let tool_context = ToolContext { call_id: call.call_id.clone(), cancellation: cancellation.clone(), deadline, max_output_bytes: options.max_tool_output_bytes, original_question, request: tool_request, local_session: self.local_session.clone(), parent: parent.clone() };
+                                let tool_context = ToolContext { agent_id: self.id.clone(), call_id: call.call_id.clone(), cancellation: cancellation.clone(), deadline, max_output_bytes: options.max_tool_output_bytes, original_question, request: tool_request, local_session: self.local_session.clone(), parent: parent.clone() };
                                 match run_tool(tool, arguments, tool_context, context, cancellation, budget).await? {
                                     // The call's budget expired: the model is told, and the
                                     // turn goes on with the rest of the batch.

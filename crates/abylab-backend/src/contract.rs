@@ -801,12 +801,16 @@ pub enum Event {
     /// A tool call awaits authorization. The driver task blocks on the
     /// oneshot; the UI thread does not.
     PermissionAsk {
+        /// Session id (root session or child subagent id) that initiated the call.
+        session: String,
         title: String,
         options: Vec<AskOption>,
         reply: oneshot::Sender<PermissionReply>,
     },
     /// An ordinary task question. The tool waits for the UI's answer.
     UserQuestion {
+        /// Session id (root session or child subagent id) that asked the question.
+        session: String,
         question: UserQuestion,
         reply: oneshot::Sender<Option<UserQuestionReply>>,
     },

@@ -19,12 +19,14 @@ pub enum AppEvent {
     /// ACP `session/request_permission`: UI picks an option, then replies
     /// on the oneshot. The ACP task waits; the UI thread does not.
     PermissionAsk {
+        session: String,
         title: String,
         options: Vec<PermissionAskOption>,
         reply: tokio::sync::oneshot::Sender<PermissionAskReply>,
     },
     /// A model-requested task question, answered without leaving the turn.
     UserQuestion {
+        session: String,
         question: abylab_backend::UserQuestion,
         reply: tokio::sync::oneshot::Sender<Option<abylab_backend::UserQuestionReply>>,
     },

@@ -17,6 +17,7 @@ mod input;
 mod locale;
 mod markdown;
 mod pet;
+mod program_status;
 mod runtime;
 mod slots;
 mod theme;
@@ -32,8 +33,9 @@ use std::time::Duration;
 use anyhow::{bail, Context, Result};
 use crossterm::cursor::{Hide, MoveTo, Show};
 use crossterm::event::{
-    DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
-    KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+    DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste,
+    EnableFocusChange, EnableMouseCapture, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags,
+    PushKeyboardEnhancementFlags,
 };
 use crossterm::execute;
 use crossterm::terminal::{
@@ -791,6 +793,8 @@ fn main() -> Result<()> {
 
     let backend = ratatui::backend::CrosstermBackend::new(std::io::stdout());
     let mut terminal = ratatui::Terminal::new(backend)?;
+    let mut status_emitter = program_status::StatusEmitter::for_stdout();
+    let _ = status_emitter.sync(&app.program_status_snapshot(), &mut std::io::stdout());
 
     if let Ok(auto) = std::env::var("ABYLAB_AUTOPROMPT") {
         if !auto.trim().is_empty() {
@@ -857,6 +861,7 @@ fn main() -> Result<()> {
                 app.tick();
                 last_tick = std::time::Instant::now();
             }
+            let _ = status_emitter.sync(&app.program_status_snapshot(), &mut std::io::stdout());
             if app.quit {
                 break;
             }
@@ -866,6 +871,9 @@ fn main() -> Result<()> {
 
     controller.send(Cmd::Shutdown);
     restore_terminal();
+    if let Err(ref err) = run {
+        program_status::emit_error_stdout(&err.to_string());
+    }
     // Back on the normal screen: the session id and the two ways back. The app
     // owns the wording (locale + the session it ended on), the shell writes it,
     // so it survives the alternate screen (see `App::exit_notice`).
@@ -883,7 +891,8 @@ fn enter_tui() -> Result<()> {
         EnterAlternateScreen,
         Hide,
         EnableMouseCapture,
-        EnableBracketedPaste
+        EnableBracketedPaste,
+        EnableFocusChange
     )?;
     // Kitty keyboard protocol, pushed blind: terminals that support it
     // (ghostty · kitty · wezterm · iterm2 3.5+) start reporting ⌘/⌥ chords
@@ -922,6 +931,7 @@ fn install_termination_handler(_tx: mpsc::Sender<AppEvent>) -> Result<()> {
 
 fn restore_terminal() {
     let mut stdout = std::io::stdout();
+    program_status::clear_stdout();
     if pet::kitty_supported() {
         // Drop any kitty placement (panic-safe: also runs from the hook).
         let _ = stdout.write_all(pet::KITTY_DELETE_ALL.as_bytes());
@@ -930,6 +940,7 @@ fn restore_terminal() {
     let _ = execute!(
         stdout,
         Show,
+        DisableFocusChange,
         DisableBracketedPaste,
         DisableMouseCapture,
         LeaveAlternateScreen
