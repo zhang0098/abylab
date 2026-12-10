@@ -11,6 +11,8 @@ uninstall) live in
 
 ## [Unreleased]
 
+## [0.1.26] - 2026-12-10
+
 - The TUI and `abylab ask` now report their status to the terminal with OSC 7501
   (Program Status Protocol), so supporting terminals can show a spinner, a blocked
   badge for permission prompts, model questions and a missing API key, and a
@@ -733,7 +735,8 @@ First release: the abycore agent SDK, the abylab-backend driver and the
 abylab-tui canvas (composer card, markdown, palettes, `@` file mentions, image
 thumbnails), plus the one-line installer and the release pipeline.
 
-[Unreleased]: https://github.com/zhang0098/abylab/compare/v0.1.25...HEAD
+[Unreleased]: https://github.com/zhang0098/abylab/compare/v0.1.26...HEAD
+[0.1.26]: https://github.com/zhang0098/abylab/compare/v0.1.25...v0.1.26
 [0.1.25]: https://github.com/zhang0098/abylab/compare/v0.1.24...v0.1.25
 [0.1.24]: https://github.com/zhang0098/abylab/compare/v0.1.23...v0.1.24
 [0.1.23]: https://github.com/zhang0098/abylab/compare/v0.1.22...v0.1.23

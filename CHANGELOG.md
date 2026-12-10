@@ -10,6 +10,8 @@
 
 ## [Unreleased]
 
+## [0.1.26] - 2026-12-10
+
 - TUI 和 `abylab ask` 现在通过 OSC 7501（Program Status Protocol）向终端上报状态：支持该协议
   的终端可以显示运行中的转圈、权限审批 / 模型反问 / 未配置 API Key 的阻塞徽标，以及完成 /
   失败徽标，消息里带当前工具或计划任务和 `todo_write` 的进度。子代理拥有各自的嵌套记录，
@@ -553,7 +555,8 @@
 卡片、markdown、主题包、`@` 文件提及、图片缩略图），一条命令的安装脚本和
 release 流水线。
 
-[Unreleased]: https://github.com/zhang0098/abylab/compare/v0.1.25...HEAD
+[Unreleased]: https://github.com/zhang0098/abylab/compare/v0.1.26...HEAD
+[0.1.26]: https://github.com/zhang0098/abylab/compare/v0.1.25...v0.1.26
 [0.1.25]: https://github.com/zhang0098/abylab/compare/v0.1.24...v0.1.25
 [0.1.24]: https://github.com/zhang0098/abylab/compare/v0.1.23...v0.1.24
 [0.1.23]: https://github.com/zhang0098/abylab/compare/v0.1.22...v0.1.23
