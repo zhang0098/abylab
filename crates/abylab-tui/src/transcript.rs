@@ -1010,6 +1010,36 @@ impl Transcript {
         !self.open_assistant.is_empty() || !self.open_reasoning.is_empty()
     }
 
+    /// Is a reasoning block currently streaming?
+    pub fn is_reasoning(&self) -> bool {
+        !self.open_reasoning.is_empty()
+    }
+
+    /// Is an assistant response currently streaming?
+    pub fn is_responding(&self) -> bool {
+        !self.open_assistant.is_empty()
+    }
+
+    /// Latest in-flight tool call formatted as a single-line activity label
+    /// (for OSC 7501 `msg`).
+    pub fn active_tool_summary(&self) -> Option<String> {
+        self.cells.iter().rev().find_map(|cell| match &cell.kind {
+            CellKind::Tool {
+                name,
+                title,
+                ok: None,
+                ..
+            } => {
+                if title.trim().is_empty() {
+                    Some(name.clone())
+                } else {
+                    Some(format!("{name} · {}", title.trim()))
+                }
+            }
+            _ => None,
+        })
+    }
+
     /// Render every cell to wrapped, styled lines for `width` columns.
     #[allow(dead_code)] // kept for tests; the UI uses `layout` for ownership
     pub fn lines(&self, theme: &Theme, width: u16, spinner: char) -> Vec<Line<'static>> {

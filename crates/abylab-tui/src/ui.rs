@@ -3967,6 +3967,7 @@ mod tests {
         use crate::bus::PermissionAskOption;
         let mut app = test_app();
         app.permission_ask = Some(PermissionAskOverlay {
+            session: app.session_id.clone(),
             title: "bash".into(),
             sel: 1,
             options: vec![
@@ -4004,6 +4005,7 @@ mod tests {
         use crate::app::UserQuestionOverlay;
         let mut app = test_app();
         app.user_question = Some(UserQuestionOverlay {
+            session: app.session_id.clone(),
             question: abylab_backend::UserQuestion {
                 id: "confirm".into(),
                 question: "Proceed with the update?".into(),
@@ -4046,6 +4048,7 @@ mod tests {
         use crate::app::UserQuestionOverlay;
         let mut app = test_app();
         app.user_question = Some(UserQuestionOverlay {
+            session: app.session_id.clone(),
             question: abylab_backend::UserQuestion {
                 id: "confirm".into(),
                 question: "Proceed?".into(),
@@ -4206,6 +4209,7 @@ mod tests {
         use crate::app::{PermissionAskOverlay, UserQuestionOverlay};
         let mut app = test_app();
         app.user_question = Some(UserQuestionOverlay {
+            session: app.session_id.clone(),
             question: abylab_backend::UserQuestion {
                 id: "confirm".into(),
                 question: "A question behind the permission card".into(),
@@ -4219,6 +4223,7 @@ mod tests {
             reply: None,
         });
         app.permission_ask = Some(PermissionAskOverlay {
+            session: app.session_id.clone(),
             title: "bash".into(),
             sel: 0,
             options: vec![crate::bus::PermissionAskOption {

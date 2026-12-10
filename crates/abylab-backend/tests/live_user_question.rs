@@ -34,7 +34,9 @@ fn model_asks_and_continues_after_a_real_answer() {
         let text = Arc::clone(&text);
         let question_count = Arc::clone(&question_count);
         move |event| match event {
-            Event::UserQuestion { question, reply } => {
+            Event::UserQuestion {
+                question, reply, ..
+            } => {
                 assert_eq!(question.id, "confirm");
                 assert_eq!(
                     question

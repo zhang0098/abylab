@@ -380,17 +380,25 @@ fn translate_backend(event: abylab_backend::Event) -> Vec<AppEvent> {
             })]
         }
         abylab_backend::Event::PermissionAsk {
+            session,
             title,
             options,
             reply,
         } => vec![AppEvent::PermissionAsk {
+            session,
             title,
             options,
             reply,
         }],
-        abylab_backend::Event::UserQuestion { question, reply } => {
-            vec![AppEvent::UserQuestion { question, reply }]
-        }
+        abylab_backend::Event::UserQuestion {
+            session,
+            question,
+            reply,
+        } => vec![AppEvent::UserQuestion {
+            session,
+            question,
+            reply,
+        }],
     }
 }
 

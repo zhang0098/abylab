@@ -11,6 +11,15 @@ uninstall) live in
 
 ## [Unreleased]
 
+- The TUI and `abylab ask` now report their status to the terminal with OSC 7501
+  (Program Status Protocol), so supporting terminals can show a spinner, a blocked
+  badge for permission prompts, model questions and a missing API key, and a
+  done/error badge, with the current tool or plan item and `todo_write` progress as
+  the message. Subagents get their own nested records, and the permission prompts
+  and questions they raise are attributed to them instead of the main session.
+  Reports are silent on terminals that ignore them; `ABY_PROGRAM_STATUS=0` turns
+  them off, and `abylab ask` writes them to stderr only, never to the answer.
+
 ## [0.1.25] - 2026-11-17
 
 - Web search now always calls the DeepSeek Search API directly. Removed auxiliary

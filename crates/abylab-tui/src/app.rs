@@ -8,7 +8,7 @@
 //! empty prompt.
 
 use crate::queue_view::{PendingSteer, QueueEditState, QueuedPrompt};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
 use crossterm::event::{
@@ -526,6 +526,7 @@ pub struct SubagentView {
 
 /// Overlay for one ACP `session/request_permission` ask.
 pub struct PermissionAskOverlay {
+    pub session: String,
     pub title: String,
     pub sel: usize,
     pub options: Vec<PermissionAskOption>,
@@ -556,6 +557,7 @@ pub const CONFIRM_ROWS: usize = 2;
 
 /// The answer is sent exactly once; dropping the overlay cancels the ask.
 pub struct UserQuestionOverlay {
+    pub session: String,
     pub question: abylab_backend::UserQuestion,
     pub sel: usize,
     pub selected: Vec<bool>,
@@ -597,6 +599,20 @@ pub enum SubmitMode {
     Queue,
     /// Steer into the active turn at its next step boundary.
     Steer,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum StatusOutcome {
+    Done,
+    Error(String),
+}
+
+#[derive(Debug, Clone, Default)]
+struct SubagentStatusMeta {
+    outcome: Option<StatusOutcome>,
+    /// Cleared from the terminal's OSC 7501 record set once settled and
+    /// superseded or acknowledged, while keeping the view in the agent rail.
+    cleared: bool,
 }
 
 pub struct App {
@@ -784,6 +800,15 @@ pub struct App {
     /// A first prompt was handed to the controller but has not reached the
     /// ACP request task yet. Runtime startup alone does not make a turn busy.
     prompt_pending: bool,
+    /// Latest root `TurnEnd` outcome, held until `SessionStatus { running: false }`
+    /// settles the whole turn sequence (so multi-round `/goal` runs do not flash
+    /// `done` between rounds).
+    last_turn_outcome: Option<StatusOutcome>,
+    /// Settled root outcome (`done` / `error`) waiting for the user to return
+    /// or interact before falling back to `idle`.
+    unacked_outcome: Option<StatusOutcome>,
+    /// Per-subagent OSC 7501 lifecycle metadata, keyed by `SubagentView::id`.
+    subagent_status: HashMap<String, SubagentStatusMeta>,
     pub server_info: Option<String>,
     pub needs_redraw: bool,
 }
@@ -1194,6 +1219,9 @@ impl App {
             queued: 0,
             queue: Default::default(),
             prompt_pending: false,
+            last_turn_outcome: None,
+            unacked_outcome: None,
+            subagent_status: HashMap::new(),
             server_info: None,
             needs_redraw: true,
         }
@@ -1325,6 +1353,285 @@ impl App {
                  abylab --session-id {id}\n\n或在程序里用 /resume 选择"
             ),
         }
+    }
+
+    fn outcome_from_turn_end(
+        locale: Locale,
+        kind: abylab_backend::TurnStatus,
+        error: Option<&str>,
+    ) -> Option<StatusOutcome> {
+        use abylab_backend::TurnStatus;
+        match kind {
+            TurnStatus::Completed => Some(StatusOutcome::Done),
+            TurnStatus::Interrupted => None,
+            TurnStatus::Incomplete => Some(StatusOutcome::Error(
+                error
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| {
+                        locale
+                            .tr("Reached output token limit", "输出达到长度上限")
+                            .into()
+                    }),
+            )),
+            TurnStatus::Failed | TurnStatus::Error => Some(StatusOutcome::Error(
+                error
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| locale.tr("Turn failed", "回合失败").into()),
+            )),
+        }
+    }
+
+    fn acknowledge_program_status(&mut self) {
+        self.unacked_outcome = None;
+        self.clear_finished_subagent_records();
+    }
+
+    fn clear_finished_subagent_records(&mut self) {
+        for view in &self.subagents {
+            if !view.running && self.blocked_for_subagent(&view.id).is_none() {
+                if let Some(meta) = self.subagent_status.get_mut(&view.id) {
+                    meta.cleared = true;
+                }
+            }
+        }
+    }
+
+    fn is_known_subagent(&self, session: &str) -> bool {
+        !session.is_empty()
+            && session != self.session_id
+            && self.subagents.iter().any(|view| view.id == session)
+    }
+
+    fn blocked_for_root(&self) -> Option<(crate::program_status::BlockedKind, String)> {
+        self.blocked_for_filter(|session| {
+            session.is_empty() || session == self.session_id || !self.is_known_subagent(session)
+        })
+    }
+
+    fn blocked_for_subagent(
+        &self,
+        subagent_id: &str,
+    ) -> Option<(crate::program_status::BlockedKind, String)> {
+        self.blocked_for_filter(|session| session == subagent_id)
+    }
+
+    fn blocked_for_filter(
+        &self,
+        matches_session: impl Fn(&str) -> bool,
+    ) -> Option<(crate::program_status::BlockedKind, String)> {
+        use crate::program_status::BlockedKind;
+
+        let perm_titles: Vec<&str> = self
+            .permission_ask
+            .iter()
+            .chain(self.pending_permission_asks.iter())
+            .filter(|ask| !ask.reply.as_ref().is_some_and(|r| r.is_closed()))
+            .filter(|ask| matches_session(&ask.session))
+            .map(|ask| ask.title.as_str())
+            .collect();
+        if let Some(&first) = perm_titles.first() {
+            let msg = if perm_titles.len() > 1 {
+                format!("{first} (+{})", perm_titles.len() - 1)
+            } else {
+                first.to_string()
+            };
+            return Some((BlockedKind::Permission, msg));
+        }
+
+        let question_texts: Vec<&str> = self
+            .user_question
+            .iter()
+            .chain(self.pending_user_questions.iter())
+            .filter(|ask| !ask.reply.as_ref().is_some_and(|r| r.is_closed()))
+            .filter(|ask| matches_session(&ask.session))
+            .map(|ask| {
+                ask.question
+                    .header
+                    .as_deref()
+                    .filter(|h| !h.trim().is_empty())
+                    .unwrap_or(ask.question.question.as_str())
+            })
+            .collect();
+        if let Some(&first) = question_texts.first() {
+            let msg = if question_texts.len() > 1 {
+                format!("{first} (+{})", question_texts.len() - 1)
+            } else {
+                first.to_string()
+            };
+            return Some((BlockedKind::Question, msg));
+        }
+
+        None
+    }
+
+    fn plan_progress_pct(&self) -> Option<u8> {
+        let plan = self.plan.as_ref()?;
+        if plan.total == 0 {
+            return None;
+        }
+        let pct = (plan.completed.saturating_mul(100)) / plan.total;
+        Some(pct.min(100) as u8)
+    }
+
+    fn root_working_message(&self) -> String {
+        if !self.state_note.trim().is_empty() {
+            return self.state_note.clone();
+        }
+        if let Some(tool) = self.transcript.active_tool_summary() {
+            return tool;
+        }
+        if let Some(plan) = &self.plan {
+            if let Some(active) = plan.active.as_deref().filter(|s| !s.trim().is_empty()) {
+                return format!("{}/{} · {}", plan.completed, plan.total, active.trim());
+            }
+        }
+        if self.transcript.is_reasoning() {
+            return self.locale.tr("Thinking", "思考中").into();
+        }
+        if self.transcript.is_responding() {
+            return self.locale.tr("Responding", "回复中").into();
+        }
+        self.locale.tr("Working", "处理中").into()
+    }
+
+    fn subagent_record_id(&self, subagent_id: &str) -> Option<String> {
+        let mut chain: Vec<&str> = Vec::new();
+        let mut current = subagent_id;
+        let mut visited = 0usize;
+        while current != self.session_id && visited <= self.subagents.len() {
+            chain.push(current);
+            visited += 1;
+            let Some(view) = self.subagents.iter().find(|v| v.id == current) else {
+                break;
+            };
+            if view.parent.is_empty()
+                || view.parent == self.session_id
+                || view.parent == current
+                || chain.contains(&view.parent.as_str())
+            {
+                break;
+            }
+            current = view.parent.as_str();
+        }
+        chain.reverse();
+        crate::program_status::build_record_id(&chain)
+    }
+
+    /// Pure projection from live TUI state to an OSC 7501 status snapshot
+    /// (one root record plus active/recent subagent child records).
+    pub fn program_status_snapshot(&self) -> crate::program_status::StatusSnapshot {
+        use crate::program_status::{
+            BlockedKind, ProgramState, StatusReport, StatusSnapshot, MAX_CHILD_RECORDS,
+        };
+
+        let progress = self.plan_progress_pct();
+        let root = if let Some((kind, msg)) = self.blocked_for_root() {
+            StatusReport::root(ProgramState::Blocked)
+                .with_kind(kind)
+                .with_progress(progress)
+                .with_msg(msg)
+        } else if !self.cfg.has_credentials() {
+            StatusReport::root(ProgramState::Blocked)
+                .with_kind(BlockedKind::Auth)
+                .with_msg(
+                    self.locale
+                        .tr("API key required (/login)", "需要配置 API Key (/login)"),
+                )
+        } else if self.state == RunState::Running
+            || self.prompt_pending
+            || (self.state == RunState::Starting && self.prompt_pending)
+        {
+            StatusReport::root(ProgramState::Working)
+                .with_progress(progress)
+                .with_msg(self.root_working_message())
+        } else if let Some(outcome) = &self.unacked_outcome {
+            match outcome {
+                StatusOutcome::Done => {
+                    let msg = self
+                        .session_title
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .map(|t| format!("{} · {}", self.locale.tr("Completed", "已完成"), t))
+                        .unwrap_or_else(|| self.locale.tr("Completed", "已完成").into());
+                    StatusReport::root(ProgramState::Done).with_msg(msg)
+                }
+                StatusOutcome::Error(err) => {
+                    StatusReport::root(ProgramState::Error).with_msg(err.clone())
+                }
+            }
+        } else {
+            StatusReport::root(ProgramState::Idle)
+        };
+
+        // Prioritize blocked/running subagents first, then most recent finished
+        // subagents up to `MAX_CHILD_RECORDS` (staying well under the spec's
+        // 64-record minimum).
+        let mut active_children: Vec<StatusReport> = Vec::new();
+        let mut finished_children: Vec<StatusReport> = Vec::new();
+
+        for view in &self.subagents {
+            let blocked = self.blocked_for_subagent(&view.id);
+            let meta = self.subagent_status.get(&view.id);
+            if !view.running && blocked.is_none() && meta.is_some_and(|m| m.cleared) {
+                continue;
+            }
+            let Some(record_id) = self.subagent_record_id(&view.id) else {
+                continue;
+            };
+            if let Some((kind, msg)) = blocked {
+                active_children.push(
+                    StatusReport::child(record_id, ProgramState::Blocked)
+                        .with_kind(kind)
+                        .with_title(view.label.clone())
+                        .with_msg(msg),
+                );
+            } else if view.running {
+                let msg = view
+                    .transcript
+                    .active_tool_summary()
+                    .or_else(|| {
+                        view.transcript
+                            .is_reasoning()
+                            .then(|| self.locale.tr("Thinking", "思考中").to_string())
+                    })
+                    .or_else(|| {
+                        view.transcript
+                            .is_responding()
+                            .then(|| self.locale.tr("Responding", "回复中").to_string())
+                    })
+                    .unwrap_or_else(|| self.locale.tr("Working", "处理中").to_string());
+                active_children.push(
+                    StatusReport::child(record_id, ProgramState::Working)
+                        .with_title(view.label.clone())
+                        .with_msg(msg),
+                );
+            } else {
+                let report = match meta.and_then(|m| m.outcome.as_ref()) {
+                    Some(StatusOutcome::Error(err)) => {
+                        StatusReport::child(record_id, ProgramState::Error)
+                            .with_title(view.label.clone())
+                            .with_msg(err.clone())
+                    }
+                    _ => StatusReport::child(record_id, ProgramState::Done)
+                        .with_title(view.label.clone())
+                        .with_msg(self.locale.tr("Completed", "已完成")),
+                };
+                finished_children.push(report);
+            }
+        }
+
+        let mut children = active_children;
+        if children.len() < MAX_CHILD_RECORDS {
+            let room = MAX_CHILD_RECORDS - children.len();
+            let start = finished_children.len().saturating_sub(room);
+            children.extend(finished_children.drain(start..));
+        } else {
+            children.truncate(MAX_CHILD_RECORDS);
+        }
+
+        StatusSnapshot { root, children }
     }
 
     /// The startup splash: the ASCII wordmark, the project URL and the launch
@@ -1846,6 +2153,8 @@ impl App {
                         self.prompt_pending = false;
                         self.state = RunState::Idle;
                         self.run_started = None;
+                        self.last_turn_outcome = None;
+                        self.unacked_outcome = Some(StatusOutcome::Error(err.clone()));
                         self.transcript.push_notice(NoticeLevel::Error, err);
                     }
                     // An advisory is not a failure: nothing about the run state
@@ -1862,6 +2171,10 @@ impl App {
                         self.state = RunState::Idle;
                         self.run_started = None;
                         self.state_note.clear();
+                        // OSC 7501: user interrupt reports `idle`, never `done`/`error`.
+                        self.last_turn_outcome = None;
+                        self.unacked_outcome = None;
+                        self.clear_finished_subagent_records();
                         self.transcript.cancel_open_work();
                         self.transcript.push_notice(
                             NoticeLevel::Warn,
@@ -1975,13 +2288,18 @@ impl App {
                 self.needs_redraw = true;
             }
             AppEvent::PermissionAsk {
+                session,
                 title,
                 options,
                 reply,
             } => {
-                self.open_permission_ask(title, options, reply);
+                self.open_permission_ask(session, title, options, reply);
             }
-            AppEvent::UserQuestion { question, reply } => {
+            AppEvent::UserQuestion {
+                session,
+                question,
+                reply,
+            } => {
                 if reply.is_closed() {
                     return;
                 }
@@ -1993,6 +2311,7 @@ impl App {
                     self.finish_user_question(None);
                 }
                 let ask = UserQuestionOverlay {
+                    session,
                     selected: vec![false; question.options.len()],
                     sel: 0,
                     custom: String::new(),
@@ -2035,6 +2354,8 @@ impl App {
                     transcript,
                 });
             }
+            self.subagent_status
+                .insert(child.clone(), SubagentStatusMeta::default());
             if parent == &self.session_id {
                 self.transcript.apply(ui);
             } else if let Some(view) = self.subagents.iter_mut().find(|view| view.id == *parent) {
@@ -2053,6 +2374,10 @@ impl App {
                     view.running = false;
                     view.parent.clone()
                 });
+            let meta = self.subagent_status.entry(child.clone()).or_default();
+            if meta.outcome.is_none() {
+                meta.outcome = Some(StatusOutcome::Done);
+            }
             if parent.as_deref() == Some(self.session_id.as_str()) {
                 self.transcript.apply(ui);
             } else if let Some(parent) = parent {
@@ -2067,6 +2392,19 @@ impl App {
         if let Some(session) = ui_session(&ui) {
             if session != self.session_id {
                 if let Some(view) = self.subagents.iter_mut().find(|view| view.id == session) {
+                    match &ui {
+                        E::TurnStart { .. } | E::SessionStatus { running: true, .. } => {
+                            view.running = true;
+                            self.subagent_status
+                                .insert(session.to_string(), SubagentStatusMeta::default());
+                        }
+                        E::TurnEnd { kind, error, .. } => {
+                            let meta = self.subagent_status.entry(session.to_string()).or_default();
+                            meta.outcome =
+                                Self::outcome_from_turn_end(self.locale, *kind, error.as_deref());
+                        }
+                        _ => {}
+                    }
                     view.transcript.apply(ui);
                     self.needs_redraw = true;
                     return;
@@ -2126,6 +2464,19 @@ impl App {
                     self.todo_dialog = None;
                 }
             }
+            E::TurnStart { session, .. } if *session == self.session_id => {
+                self.last_turn_outcome = None;
+                self.unacked_outcome = None;
+            }
+            E::TurnEnd {
+                session,
+                kind,
+                error,
+                ..
+            } if *session == self.session_id => {
+                self.last_turn_outcome =
+                    Self::outcome_from_turn_end(self.locale, *kind, error.as_deref());
+            }
             _ => {}
         }
 
@@ -2137,6 +2488,7 @@ impl App {
                     RunState::Idle
                 };
                 if *running {
+                    self.unacked_outcome = None;
                     if self.run_started.is_none() {
                         self.run_started = Some(Instant::now());
                     }
@@ -2144,6 +2496,15 @@ impl App {
                     self.prompt_pending = false;
                     self.run_started = None;
                     self.state_note.clear();
+                    let settled = self.last_turn_outcome.take();
+                    if self.queued == 0 {
+                        // Promote the settled turn outcome (`done` / `error`)
+                        // once no queued follow-ups or goal rounds remain, and
+                        // clear finished subagent child records so only active
+                        // background workers remain alongside root.
+                        self.unacked_outcome = settled;
+                        self.clear_finished_subagent_records();
+                    }
                     // A background child may still be waiting for an answer
                     // after the parent turn becomes idle.
                     if !self.subagents.iter().any(|view| view.running) {
@@ -2162,13 +2523,26 @@ impl App {
     fn handle_term(&mut self, ev: Event, ctl: &Controller) {
         match ev {
             Event::Key(key) if key.kind != KeyEventKind::Release => {
+                self.acknowledge_program_status();
                 // CG rescue first: a bare arrow/⌫ with ⌘/⌥ physically held
                 // gets its modifier restored (macOS terminals drop them).
                 self.handle_key(crate::input::rescue_key(key), ctl)
             }
-            Event::Mouse(mouse) => self.handle_mouse(mouse),
+            Event::Mouse(mouse) => {
+                if matches!(
+                    mouse.kind,
+                    MouseEventKind::Down(_) | MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+                ) {
+                    self.acknowledge_program_status();
+                }
+                self.handle_mouse(mouse)
+            }
+            Event::FocusGained => {
+                self.acknowledge_program_status();
+            }
             Event::Resize(..) => self.needs_redraw = true,
             Event::Paste(text) => {
+                self.acknowledge_program_status();
                 if let Some(keys) = decode_leaked_csi_u_keys(&text) {
                     for key in keys {
                         if key.kind != KeyEventKind::Release {
@@ -3137,6 +3511,7 @@ impl App {
     }
 
     fn handle_key(&mut self, key: KeyEvent, ctl: &Controller) {
+        self.acknowledge_program_status();
         self.handle_key_inner(key, ctl);
         // Every handled key ends here: Esc, a closed list or a moved
         // highlight drops a stale theme preview (see `handle` for the
@@ -3876,6 +4251,7 @@ impl App {
 
     fn open_permission_ask(
         &mut self,
+        session: String,
         title: String,
         options: Vec<PermissionAskOption>,
         reply: tokio::sync::oneshot::Sender<PermissionAskReply>,
@@ -3892,6 +4268,7 @@ impl App {
         }
         let sel = permission_ask_default_sel(&options);
         let ask = PermissionAskOverlay {
+            session,
             title,
             sel,
             options,
@@ -4730,6 +5107,8 @@ impl App {
         self.queued = 0;
         self.queue.reset();
         self.prompt_pending = false;
+        self.last_turn_outcome = None;
+        self.unacked_outcome = None;
         // A different session reports its own preset; nothing of the old one's
         // request is in flight behind it.
         self.pending_permission = None;
@@ -4742,6 +5121,7 @@ impl App {
 
     fn reset_subagent_views(&mut self) {
         self.subagents.clear();
+        self.subagent_status.clear();
         self.active_subagent = None;
         if matches!(
             self.picker.as_ref().map(|picker| picker.kind),
@@ -9944,6 +10324,7 @@ mod mode_tests {
         let (tx, rx) = tokio::sync::oneshot::channel();
         app.handle(
             AppEvent::UserQuestion {
+                session: app.session_id.clone(),
                 question: user_question(&["Yes", "No"], false),
                 reply: tx,
             },
@@ -9956,6 +10337,7 @@ mod mode_tests {
         let (tx, rx) = tokio::sync::oneshot::channel();
         app.handle(
             AppEvent::UserQuestion {
+                session: app.session_id.clone(),
                 question: user_question(&["A", "B"], true),
                 reply: tx,
             },
@@ -9974,6 +10356,7 @@ mod mode_tests {
         let (tx, rx) = tokio::sync::oneshot::channel();
         app.handle(
             AppEvent::UserQuestion {
+                session: app.session_id.clone(),
                 question: user_question(&[], false),
                 reply: tx,
             },
@@ -9989,6 +10372,7 @@ mod mode_tests {
         let (tx, rx) = tokio::sync::oneshot::channel();
         app.handle(
             AppEvent::UserQuestion {
+                session: app.session_id.clone(),
                 question: user_question(&["Yes", "No"], false),
                 reply: tx,
             },
@@ -10000,6 +10384,7 @@ mod mode_tests {
         let (tx, rx) = tokio::sync::oneshot::channel();
         app.handle(
             AppEvent::UserQuestion {
+                session: app.session_id.clone(),
                 question: user_question(&["Yes", "No"], false),
                 reply: tx,
             },
@@ -10026,6 +10411,7 @@ mod mode_tests {
             question.id = id.into();
             app.handle(
                 AppEvent::UserQuestion {
+                    session: app.session_id.clone(),
                     question,
                     reply: tx,
                 },
@@ -10064,6 +10450,7 @@ mod mode_tests {
         let (tx, rx) = tokio::sync::oneshot::channel();
         app.handle(
             AppEvent::UserQuestion {
+                session: "child-1".into(),
                 question: user_question(&["Yes"], false),
                 reply: tx,
             },
@@ -10087,6 +10474,7 @@ mod mode_tests {
         let (question_tx, question_rx) = tokio::sync::oneshot::channel();
         app.handle(
             AppEvent::UserQuestion {
+                session: app.session_id.clone(),
                 question: user_question(&[], false),
                 reply: question_tx,
             },
@@ -10095,6 +10483,7 @@ mod mode_tests {
         let (permission_tx, permission_rx) = tokio::sync::oneshot::channel();
         app.handle(
             AppEvent::PermissionAsk {
+                session: app.session_id.clone(),
                 title: "bash".into(),
                 options: ask_options(),
                 reply: permission_tx,
@@ -10128,6 +10517,7 @@ mod mode_tests {
         let (tx, rx) = tokio::sync::oneshot::channel();
         app.handle(
             AppEvent::UserQuestion {
+                session: app.session_id.clone(),
                 question: user_question(&[], false),
                 reply: tx,
             },
@@ -10144,6 +10534,7 @@ mod mode_tests {
         let (tx, rx) = tokio::sync::oneshot::channel();
         app.handle(
             AppEvent::PermissionAsk {
+                session: app.session_id.clone(),
                 title: "bash".into(),
                 options: ask_options(),
                 reply: tx,
@@ -10167,6 +10558,7 @@ mod mode_tests {
         let (tx, rx) = tokio::sync::oneshot::channel();
         app.handle(
             AppEvent::PermissionAsk {
+                session: app.session_id.clone(),
                 title: "bash".into(),
                 options: ask_options(),
                 reply: tx,
@@ -10189,6 +10581,7 @@ mod mode_tests {
             let (tx, rx) = tokio::sync::oneshot::channel();
             app.handle(
                 AppEvent::PermissionAsk {
+                    session: app.session_id.clone(),
                     title: title.into(),
                     options: ask_options(),
                     reply: tx,
@@ -12954,5 +13347,456 @@ mod git_branch_tests {
         app.tick();
         assert_eq!(app.git_branch.as_deref(), Some("feature/next"));
         assert!(app.needs_redraw, "a branch change repaints the cap");
+    }
+}
+
+#[cfg(test)]
+mod program_status_tests {
+    use super::*;
+    use crate::program_status::{BlockedKind, ProgramState};
+    use abylab_backend::{PlanItem, PlanStatus, TurnStatus, UserQuestion, UserQuestionOption};
+
+    fn make_app(api_key: Option<&str>, locale: Locale) -> (App, Controller) {
+        let dir = std::env::temp_dir().join(format!(
+            "aby-progstatus-{}-{}",
+            std::process::id(),
+            timestamp()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let cfg = RuntimeConfig {
+            messages: Default::default(),
+            web: Default::default(),
+            workspace: dir.to_string_lossy().into_owned(),
+            home: dir.to_string_lossy().into_owned(),
+            sessions_root: dir.join("sessions").to_string_lossy().into_owned(),
+            provider: "deepseek".into(),
+            model: "deepseek-flash".into(),
+            max_tokens: None,
+            base_url: None,
+            api_key: api_key.map(str::to_string),
+            key_origin: api_key.map(|_| crate::runtime::KeyOrigin::Stored),
+        };
+        let mut app = App::new(crate::theme::Theme::dark(), cfg, "aby-root".into());
+        app.locale = locale;
+        app.transcript.set_locale(locale);
+        let (ctl, _rx) = crate::controller::test_controller();
+        (app, ctl)
+    }
+
+    fn ask_options() -> Vec<PermissionAskOption> {
+        vec![
+            PermissionAskOption {
+                option_id: "reject".into(),
+                kind: "reject_once".into(),
+                name: "Reject".into(),
+            },
+            PermissionAskOption {
+                option_id: "allow".into(),
+                kind: "allow_once".into(),
+                name: "Allow once".into(),
+            },
+        ]
+    }
+
+    fn simple_question(header: Option<&str>, question: &str) -> UserQuestion {
+        UserQuestion {
+            id: "q1".into(),
+            question: question.into(),
+            header: header.map(str::to_string),
+            options: vec![UserQuestionOption {
+                label: "Yes".into(),
+                description: None,
+            }],
+            multi_select: false,
+        }
+    }
+
+    #[test]
+    fn unauthenticated_app_reports_blocked_auth_in_active_locale() {
+        let (mut app, _ctl) = make_app(None, Locale::Zh);
+        let snap = app.program_status_snapshot();
+        assert_eq!(snap.root.state, ProgramState::Blocked);
+        assert_eq!(snap.root.kind, Some(BlockedKind::Auth));
+        assert_eq!(snap.root.msg.as_deref(), Some("需要配置 API Key (/login)"));
+
+        app.locale = Locale::En;
+        let snap_en = app.program_status_snapshot();
+        assert_eq!(snap_en.root.state, ProgramState::Blocked);
+        assert_eq!(snap_en.root.kind, Some(BlockedKind::Auth));
+        assert_eq!(
+            snap_en.root.msg.as_deref(),
+            Some("API key required (/login)")
+        );
+
+        app.cfg.api_key = Some("sk-test".into());
+        assert_eq!(app.program_status_snapshot().root.state, ProgramState::Idle);
+    }
+
+    #[test]
+    fn root_turn_lifecycle_covers_working_plan_blocked_done_and_ack() {
+        let (mut app, ctl) = make_app(Some("sk-test"), Locale::En);
+        assert_eq!(app.program_status_snapshot().root.state, ProgramState::Idle);
+
+        // Turn starts + plan progress + tool call
+        app.handle(
+            AppEvent::Ui(crate::events::UiEvent::TurnStart {
+                session: "aby-root".into(),
+                turn: 1,
+            }),
+            &ctl,
+        );
+        app.handle(
+            AppEvent::Ui(crate::events::UiEvent::SessionStatus {
+                session: "aby-root".into(),
+                running: true,
+            }),
+            &ctl,
+        );
+        app.handle(
+            AppEvent::Ui(crate::events::UiEvent::Plan {
+                session: "aby-root".into(),
+                summary: "1/4".into(),
+                todos: vec![
+                    PlanItem {
+                        content: "Read".into(),
+                        status: PlanStatus::Completed,
+                    },
+                    PlanItem {
+                        content: "Patch".into(),
+                        status: PlanStatus::InProgress,
+                    },
+                    PlanItem {
+                        content: "Test".into(),
+                        status: PlanStatus::Pending,
+                    },
+                    PlanItem {
+                        content: "Ship".into(),
+                        status: PlanStatus::Pending,
+                    },
+                ],
+                active: Some("Patch".into()),
+                active_extra: 0,
+                completed: 1,
+                total: 4,
+            }),
+            &ctl,
+        );
+        let snap = app.program_status_snapshot();
+        assert_eq!(snap.root.state, ProgramState::Working);
+        assert_eq!(snap.root.progress, Some(25));
+        assert_eq!(snap.root.msg.as_deref(), Some("1/4 · Patch"));
+
+        // Running tool overrides plan label in msg
+        app.handle(
+            AppEvent::Ui(crate::events::UiEvent::ToolCall {
+                session: "aby-root".into(),
+                call_id: "c1".into(),
+                name: "bash".into(),
+                arguments: r#"{"command":"cargo test"}"#.into(),
+            }),
+            &ctl,
+        );
+        let snap = app.program_status_snapshot();
+        assert_eq!(snap.root.state, ProgramState::Working);
+        assert_eq!(snap.root.msg.as_deref(), Some("bash · cargo test"));
+
+        // Root permission ask blocks root
+        let (ptx, _prx) = tokio::sync::oneshot::channel();
+        app.handle(
+            AppEvent::PermissionAsk {
+                session: "aby-root".into(),
+                title: "allow bash?".into(),
+                options: ask_options(),
+                reply: ptx,
+            },
+            &ctl,
+        );
+        let snap = app.program_status_snapshot();
+        assert_eq!(snap.root.state, ProgramState::Blocked);
+        assert_eq!(snap.root.kind, Some(BlockedKind::Permission));
+        assert_eq!(snap.root.progress, Some(25));
+        assert_eq!(snap.root.msg.as_deref(), Some("allow bash?"));
+
+        // Answer permission ask -> resumes working
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &ctl);
+        assert_eq!(
+            app.program_status_snapshot().root.state,
+            ProgramState::Working
+        );
+
+        // Root user question blocks root
+        let (qtx, _qrx) = tokio::sync::oneshot::channel();
+        app.handle(
+            AppEvent::UserQuestion {
+                session: "aby-root".into(),
+                question: simple_question(Some("Deploy target"), "Which region?"),
+                reply: qtx,
+            },
+            &ctl,
+        );
+        let snap = app.program_status_snapshot();
+        assert_eq!(snap.root.state, ProgramState::Blocked);
+        assert_eq!(snap.root.kind, Some(BlockedKind::Question));
+        assert_eq!(snap.root.msg.as_deref(), Some("Deploy target"));
+
+        // Answer question -> resumes working
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &ctl);
+        assert_eq!(
+            app.program_status_snapshot().root.state,
+            ProgramState::Working
+        );
+
+        // Turn completes and settles -> done
+        app.handle(
+            AppEvent::Ui(crate::events::UiEvent::TurnEnd {
+                session: "aby-root".into(),
+                turn: 1,
+                kind: TurnStatus::Completed,
+                error: None,
+                usage: Default::default(),
+            }),
+            &ctl,
+        );
+        // Intermediate TurnEnd before SessionStatus(false) (e.g. /goal round) stays working
+        assert_eq!(
+            app.program_status_snapshot().root.state,
+            ProgramState::Working
+        );
+
+        app.handle(
+            AppEvent::Ui(crate::events::UiEvent::SessionStatus {
+                session: "aby-root".into(),
+                running: false,
+            }),
+            &ctl,
+        );
+        let snap = app.program_status_snapshot();
+        assert_eq!(snap.root.state, ProgramState::Done);
+        assert_eq!(snap.root.msg.as_deref(), Some("Completed"));
+
+        // FocusGained acknowledges done -> idle
+        app.handle(AppEvent::Term(Event::FocusGained), &ctl);
+        assert_eq!(app.program_status_snapshot().root.state, ProgramState::Idle);
+    }
+
+    #[test]
+    fn interrupt_reports_idle_and_failures_report_error() {
+        let (mut app, ctl) = make_app(Some("sk-test"), Locale::En);
+
+        app.handle(
+            AppEvent::Ui(crate::events::UiEvent::SessionStatus {
+                session: "aby-root".into(),
+                running: true,
+            }),
+            &ctl,
+        );
+        app.handle(
+            AppEvent::Ui(crate::events::UiEvent::TurnEnd {
+                session: "aby-root".into(),
+                turn: 1,
+                kind: TurnStatus::Interrupted,
+                error: None,
+                usage: Default::default(),
+            }),
+            &ctl,
+        );
+        app.handle(
+            AppEvent::Ui(crate::events::UiEvent::SessionStatus {
+                session: "aby-root".into(),
+                running: false,
+            }),
+            &ctl,
+        );
+        assert_eq!(app.program_status_snapshot().root.state, ProgramState::Idle);
+
+        // Turn error -> error state until acknowledged
+        app.handle(
+            AppEvent::Ui(crate::events::UiEvent::SessionStatus {
+                session: "aby-root".into(),
+                running: true,
+            }),
+            &ctl,
+        );
+        app.handle(
+            AppEvent::Ui(crate::events::UiEvent::TurnEnd {
+                session: "aby-root".into(),
+                turn: 2,
+                kind: TurnStatus::Error,
+                error: Some("rate limited".into()),
+                usage: Default::default(),
+            }),
+            &ctl,
+        );
+        app.handle(
+            AppEvent::Ui(crate::events::UiEvent::SessionStatus {
+                session: "aby-root".into(),
+                running: false,
+            }),
+            &ctl,
+        );
+        let snap = app.program_status_snapshot();
+        assert_eq!(snap.root.state, ProgramState::Error);
+        assert_eq!(snap.root.msg.as_deref(), Some("rate limited"));
+
+        // Key press clears error back to idle
+        app.handle(
+            AppEvent::Term(Event::Key(KeyEvent::new(
+                KeyCode::Char('a'),
+                KeyModifiers::NONE,
+            ))),
+            &ctl,
+        );
+        assert_eq!(app.program_status_snapshot().root.state, ProgramState::Idle);
+    }
+
+    #[test]
+    fn subagent_asks_attribute_to_child_records_without_blocking_root() {
+        let (mut app, ctl) = make_app(Some("sk-test"), Locale::En);
+        let child_id = "agent-0123456789abcdef0123456789abcdef";
+        let grandchild_id = "agent-fedcba9876543210fedcba9876543210";
+
+        app.handle(
+            AppEvent::Ui(crate::events::UiEvent::SessionStatus {
+                session: "aby-root".into(),
+                running: true,
+            }),
+            &ctl,
+        );
+        app.handle(
+            AppEvent::Ui(crate::events::UiEvent::SubagentStarted {
+                parent: "aby-root".into(),
+                child: child_id.into(),
+                label: Some("Research".into()),
+            }),
+            &ctl,
+        );
+        app.handle(
+            AppEvent::Ui(crate::events::UiEvent::SubagentStarted {
+                parent: child_id.into(),
+                child: grandchild_id.into(),
+                label: Some("Verify".into()),
+            }),
+            &ctl,
+        );
+
+        // Child asks permission, grandchild asks a question
+        let (ptx, _prx) = tokio::sync::oneshot::channel();
+        app.handle(
+            AppEvent::PermissionAsk {
+                session: child_id.into(),
+                title: "allow bash?".into(),
+                options: ask_options(),
+                reply: ptx,
+            },
+            &ctl,
+        );
+        let (qtx, _qrx) = tokio::sync::oneshot::channel();
+        app.handle(
+            AppEvent::UserQuestion {
+                session: grandchild_id.into(),
+                question: simple_question(None, "Ship now?"),
+                reply: qtx,
+            },
+            &ctl,
+        );
+
+        let snap = app.program_status_snapshot();
+        // Root stays working; each subagent carries its own blocked state
+        assert_eq!(snap.root.state, ProgramState::Working);
+        assert_eq!(snap.children.len(), 2);
+
+        let child_rec = &snap.children[0];
+        assert_eq!(child_rec.id.as_deref(), Some("agent-0123456789abcdef"));
+        assert_eq!(child_rec.state, ProgramState::Blocked);
+        assert_eq!(child_rec.kind, Some(BlockedKind::Permission));
+        assert_eq!(child_rec.title.as_deref(), Some("Research"));
+        assert_eq!(child_rec.msg.as_deref(), Some("allow bash?"));
+
+        let grand_rec = &snap.children[1];
+        assert_eq!(
+            grand_rec.id.as_deref(),
+            Some("agent-0123456789abcdef/agent-fedcba9876543210")
+        );
+        assert_eq!(grand_rec.state, ProgramState::Blocked);
+        assert_eq!(grand_rec.kind, Some(BlockedKind::Question));
+        assert_eq!(grand_rec.title.as_deref(), Some("Verify"));
+        assert_eq!(grand_rec.msg.as_deref(), Some("Ship now?"));
+
+        // Answer both asks, finish child while grandchild keeps running in background
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &ctl);
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &ctl);
+        app.handle(
+            AppEvent::Ui(crate::events::UiEvent::SubagentFinished {
+                child: child_id.into(),
+            }),
+            &ctl,
+        );
+        let snap = app.program_status_snapshot();
+        let child_after = snap
+            .children
+            .iter()
+            .find(|c| c.id.as_deref() == Some("agent-0123456789abcdef"))
+            .expect("finished child record");
+        let grand_after = snap
+            .children
+            .iter()
+            .find(|c| c.id.as_deref() == Some("agent-0123456789abcdef/agent-fedcba9876543210"))
+            .expect("running grandchild record");
+        assert_eq!(child_after.state, ProgramState::Done);
+        assert_eq!(grand_after.state, ProgramState::Working);
+
+        // Parent turn settles: finished child is cleared, still-running grandchild survives
+        app.handle(
+            AppEvent::Ui(crate::events::UiEvent::TurnEnd {
+                session: "aby-root".into(),
+                turn: 1,
+                kind: TurnStatus::Completed,
+                error: None,
+                usage: Default::default(),
+            }),
+            &ctl,
+        );
+        app.handle(
+            AppEvent::Ui(crate::events::UiEvent::SessionStatus {
+                session: "aby-root".into(),
+                running: false,
+            }),
+            &ctl,
+        );
+        let snap = app.program_status_snapshot();
+        assert_eq!(snap.root.state, ProgramState::Done);
+        assert_eq!(snap.children.len(), 1);
+        assert_eq!(
+            snap.children[0].id.as_deref(),
+            Some("agent-0123456789abcdef/agent-fedcba9876543210")
+        );
+        assert_eq!(snap.children[0].state, ProgramState::Working);
+
+        // Background grandchild finishes with error while root is idle, then ack clears it
+        app.handle(AppEvent::Term(Event::FocusGained), &ctl);
+        assert_eq!(app.program_status_snapshot().root.state, ProgramState::Idle);
+        app.handle(
+            AppEvent::Ui(crate::events::UiEvent::TurnEnd {
+                session: grandchild_id.into(),
+                turn: 1,
+                kind: TurnStatus::Error,
+                error: Some("build failed".into()),
+                usage: Default::default(),
+            }),
+            &ctl,
+        );
+        app.handle(
+            AppEvent::Ui(crate::events::UiEvent::SubagentFinished {
+                child: grandchild_id.into(),
+            }),
+            &ctl,
+        );
+        let snap = app.program_status_snapshot();
+        assert_eq!(snap.children.len(), 1);
+        assert_eq!(snap.children[0].state, ProgramState::Error);
+        assert_eq!(snap.children[0].msg.as_deref(), Some("build failed"));
+
+        app.handle(AppEvent::Term(Event::FocusGained), &ctl);
+        assert!(app.program_status_snapshot().children.is_empty());
     }
 }

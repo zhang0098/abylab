@@ -8,6 +8,7 @@ pub(super) fn context(output_limit: usize) -> ToolContext {
     let request =
         RequestContext::new(cancellation.clone(), None, 16, Arc::new(Mutex::new(vec![]))).unwrap();
     ToolContext {
+        agent_id: "agent-local-test".into(),
         original_question: None,
         call_id: "local-test".into(),
         cancellation,

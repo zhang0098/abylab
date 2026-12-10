@@ -10,6 +10,12 @@
 
 ## [Unreleased]
 
+- TUI 和 `abylab ask` 现在通过 OSC 7501（Program Status Protocol）向终端上报状态：支持该协议
+  的终端可以显示运行中的转圈、权限审批 / 模型反问 / 未配置 API Key 的阻塞徽标，以及完成 /
+  失败徽标，消息里带当前工具或计划任务和 `todo_write` 的进度。子代理拥有各自的嵌套记录，
+  它发起的权限审批和反问也归属到对应子代理，而不是主会话。不支持该协议的终端不受影响；
+  设置 `ABY_PROGRAM_STATUS=0` 可关闭，`abylab ask` 只把状态写到 stderr，绝不混入答案。
+
 ## [0.1.25] - 2026-11-17
 
 - 网页搜索统一直连 DeepSeek Search API，移除辅助 Messages 搜索模式及

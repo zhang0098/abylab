@@ -179,6 +179,7 @@ struct HostPolicy {
 /// `workspace/.abycore`.
 struct UiHooks {
     sink: Arc<dyn Fn(Event) + Send + Sync>,
+    agent_sessions: Arc<delegation::DelegationSessions>,
     permission_mode: PermissionMode,
     /// `None` disables persistence (e.g. a store failure).
     persist: Option<std::sync::Weak<PersistState>>,
@@ -344,6 +345,7 @@ impl SessionAgent {
         };
         self.inner.set_hooks(Arc::new(UiHooks {
             sink: Arc::clone(&host.sink),
+            agent_sessions: Arc::clone(&host.agent_sessions),
             permission_mode: mode,
             persist: self.persist.as_ref().map(Arc::downgrade),
             guard: RepeatGuard::default(),
@@ -447,6 +449,14 @@ impl AgentHooks for UiHooks {
         &'a self,
         call: abycore::PendingCall,
     ) -> futures_util::future::BoxFuture<'a, abycore::Result<ToolDecision>> {
+        self.authorize_for("", call)
+    }
+
+    fn authorize_for<'a>(
+        &'a self,
+        agent_id: &'a str,
+        call: abycore::PendingCall,
+    ) -> futures_util::future::BoxFuture<'a, abycore::Result<ToolDecision>> {
         // Full access is the explicit trusted-directory preset. File tools
         // already enforce the selected root policy, so safe reads and
         // workspace-scoped mutations do not need a second prompt. Bash and
@@ -478,9 +488,18 @@ impl AgentHooks for UiHooks {
             });
         }
         let sink = Arc::clone(&self.sink);
+        let session = if agent_id.is_empty() {
+            self.inbox
+                .as_ref()
+                .map(|(session, _)| session.clone())
+                .unwrap_or_default()
+        } else {
+            self.agent_sessions.session(agent_id)
+        };
         Box::pin(async move {
             let (reply_tx, reply_rx) = oneshot::channel();
             sink(Event::PermissionAsk {
+                session,
                 title: format!("allow {}?", call.name),
                 options: vec![
                     AskOption {
@@ -685,6 +704,7 @@ async fn drive(
     // fresh/restored agent; its broadcast feeds the TUI's subagent views.
     let subagents: Option<Arc<abycore::Subagents>> = local.as_ref().map(|_| {
         let child_sink = Arc::clone(&sink);
+        let child_sessions = Arc::clone(&host.agent_sessions);
         Arc::new(
             abycore::Subagents::with_config(abycore::SubagentConfig {
                 run_options: RunOptions {
@@ -697,6 +717,7 @@ async fn drive(
                 hooks: Some(Arc::new(move |_| {
                     Ok(Arc::new(UiHooks {
                         sink: Arc::clone(&child_sink),
+                        agent_sessions: Arc::clone(&child_sessions),
                         // Parent authorization remains the delegation boundary.
                         permission_mode: PermissionMode::FullAccess,
                         persist: None,
@@ -1740,7 +1761,11 @@ fn build_agent(
     let mut inner = Agent::restore(client, snapshot)?;
     ctx.local.register(&mut inner)?;
     inner.register_tool(TodoWriteTool::new(false))?;
-    inner.register_tool(AskUserQuestionTool::new(Arc::clone(&ctx.host.sink)))?;
+    let question_sessions = Arc::clone(&ctx.host.agent_sessions);
+    inner.register_tool(AskUserQuestionTool::new(
+        Arc::clone(&ctx.host.sink),
+        Arc::new(move |agent_id| question_sessions.session(agent_id)),
+    ))?;
     inner.register_tool(abycore::GetGoalTool)?;
     inner.register_tool(abycore::CreateGoalTool)?;
     inner.register_tool(abycore::UpdateGoalTool)?;
@@ -2600,6 +2625,7 @@ mod tests {
     fn hooks(mode: PermissionMode) -> UiHooks {
         UiHooks {
             sink: Arc::new(|_| {}),
+            agent_sessions: Arc::default(),
             permission_mode: mode,
             persist: None,
             guard: RepeatGuard::default(),
@@ -2623,6 +2649,49 @@ mod tests {
             arguments: arguments.into(),
             ..pending(name)
         }
+    }
+
+    #[tokio::test]
+    async fn authorize_for_attributes_permission_asks_to_root_session_or_subagent() {
+        let sessions = Arc::new(delegation::DelegationSessions::default());
+        sessions.attach("agent-root-0001", "aby-session-1");
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let hooks = UiHooks {
+            sink: Arc::new(move |event| {
+                let _ = tx.send(event);
+            }),
+            agent_sessions: Arc::clone(&sessions),
+            permission_mode: PermissionMode::WorkspaceWrite,
+            persist: None,
+            guard: RepeatGuard::default(),
+            inbox: None,
+            compaction: None,
+            context: None,
+        };
+
+        let root_auth = hooks.authorize_for("agent-root-0001", pending("bash"));
+        let respond_root = async {
+            let Event::PermissionAsk { session, reply, .. } = rx.recv().await.unwrap() else {
+                panic!("expected PermissionAsk")
+            };
+            assert_eq!(session, "aby-session-1");
+            reply
+                .send(PermissionReply::Selected("allow".into()))
+                .unwrap();
+        };
+        let (decision, ()) = tokio::join!(root_auth, respond_root);
+        assert_eq!(decision.unwrap(), ToolDecision::Allow);
+
+        let child_auth = hooks.authorize_for("agent-child-0002", pending("bash"));
+        let respond_child = async {
+            let Event::PermissionAsk { session, reply, .. } = rx.recv().await.unwrap() else {
+                panic!("expected PermissionAsk")
+            };
+            assert_eq!(session, "agent-child-0002");
+            reply.send(PermissionReply::Cancelled).unwrap();
+        };
+        let (decision, ()) = tokio::join!(child_auth, respond_child);
+        assert!(matches!(decision.unwrap(), ToolDecision::Deny(_)));
     }
 
     /// A unique scratch directory for tests that need real files on disk.

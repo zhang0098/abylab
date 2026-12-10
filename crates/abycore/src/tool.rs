@@ -31,6 +31,7 @@ impl ToolDefinition {
 
 #[derive(Clone)]
 pub struct ToolContext {
+    pub agent_id: String,
     pub call_id: String,
     pub cancellation: CancellationToken,
     /// When this call's budget runs out. A call with no budget of its own
