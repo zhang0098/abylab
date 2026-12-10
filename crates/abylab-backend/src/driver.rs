@@ -1079,7 +1079,7 @@ async fn drive(
                         let notice = if restoring {
                             format!("resumed · {} turns", next.snapshot().run_sequence)
                         } else {
-                            "new session · abycore".into()
+                            "new session".into()
                         };
                         if let Some(current) = &agent {
                             if let Some(subagents) = &subagents {
