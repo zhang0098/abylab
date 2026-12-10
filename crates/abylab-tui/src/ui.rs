@@ -89,26 +89,26 @@ pub fn draw(f: &mut Frame, app: &mut App) {
 
     let main = area;
 
-    // Composer card: one rounded box wrapping the cap row (dock / tip /
-    // · workspace title) and the native input surface (input well on top,
-    // one meta row — run state + mode/permission chips + model — at the
-    // bottom). The old shortcut-hints row is gone (the tip banner and
-    // /keys carry that).
+    // Composer card: two horizontal rules (no side borders) wrapping the
+    // cap row (dock / tip / · workspace title) and the native input surface
+    // (input well on top, one meta row — run state + mode/permission chips
+    // + model — at the bottom). The old shortcut-hints row is gone (the tip
+    // banner and /keys carry that).
     let child_view = app.active_subagent.is_some();
     let agents_h = if app.subagents.is_empty() { 0 } else { 1 };
     // Keep the conversation visually detached from the composer chrome.
     // This row is intentionally left untouched so the canvas/background
     // shows through instead of becoming another panel-colored separator.
     let gap_h = if child_view { 0 } else { 1 };
-    // Exactly one cap row tops the box (the `╭ … ─╮` border line) and the
-    // tip line carries it.
+    // Exactly one cap row tops the card (its `─` top rule) and the tip line
+    // carries it.
     let cap_h = if !child_view && main.height >= 16 {
         1
     } else {
         0
     };
-    // The box's top border is the cap row and its bottom border carries
-    // the meta row, so the box costs no extra rows — the input well stays
+    // The card's top rule is the cap row and its bottom rule carries the
+    // meta row, so the card costs no extra rows — the input well stays
     // exactly as tall as the borderless layout.
     let composer_h = if child_view {
         1
@@ -487,12 +487,12 @@ fn draw_agent_rail(f: &mut Frame, app: &App, area: Rect) {
     );
 }
 
-/// The composer card fallback for short terminals (no cap row fits): a
-/// borderless tinted surface (panel bg) that owns the status row and the
-/// input well. The amber prompt owns the working indicator (the old
-/// brand-blue edge bar is gone, issue #27). Tall enough terminals get
-/// `draw_composer_box` instead — the same surface wrapped in the rounded
-/// frame that also carries the cap row.
+/// The composer card for short terminals (no cap row fits): a borderless
+/// tinted surface (panel bg) that owns the status row and the input well.
+/// The amber prompt owns the working indicator (the old brand-blue edge bar
+/// is gone, issue #27). Tall enough terminals get `draw_composer_box`
+/// instead — the same surface bounded by a cap rule and a meta rule, open on
+/// both sides.
 fn draw_composer(f: &mut Frame, app: &mut App, area: Rect) {
     let theme = app.theme;
 
@@ -1245,54 +1245,54 @@ fn ellipsize_line(line: Line<'static>, max_width: usize, style: Style) -> Line<'
     Line::from(spans)
 }
 
-/// The composer card as one rounded box: the cap row doubles as the top
-/// border (the tip line, plus the right-aligned · workspace title) and the
-/// meta row rides the bottom border — the input well owns every inner row.
-/// The amber prompt owns the working indicator (the old brand glow that
-/// replaced the left border is gone, issue #27).
+/// The composer card as a full-width surface bounded by two horizontal
+/// rules, with no left or right border: the cap row doubles as the top rule
+/// (the tip line, plus the right-aligned · workspace title) and the meta row
+/// rides the bottom rule — the input well owns every inner row and spans the
+/// whole width. The amber prompt owns the working indicator (the old brand
+/// glow that replaced the left border is gone, issue #27).
 fn draw_composer_box(f: &mut Frame, app: &mut App, area: Rect) {
     let theme = app.theme;
     let workspace = workspace_cap_title(app, area.width as usize);
     let workspace_width = span_widths(&workspace.spans);
-    let title_budget = (area.width as usize).saturating_sub(2 + workspace_width + 1);
+    let title_budget = (area.width as usize).saturating_sub(workspace_width + 1);
     let cap = cap_line(app);
     // The todo progress chip stays clickable as long as any of it survives
-    // the ellipsis; the block paints titles starting inside the left border.
+    // the ellipsis; the block paints titles starting at the card's left edge
+    // (no border cell).
     app.plan_chip = cap.chip.and_then(|(offset, width)| {
         let start = (offset as usize).min(title_budget);
         let end = (offset as usize)
             .saturating_add(width as usize)
             .min(title_budget);
-        (end > start).then(|| Rect::new(area.x + 1 + start as u16, area.y, (end - start) as u16, 1))
+        (end > start).then(|| Rect::new(area.x + start as u16, area.y, (end - start) as u16, 1))
     });
     let title = ellipsize_line(cap.line, title_budget, Style::default().fg(theme.caption));
-    // The meta row rides the bottom border: same origin rule as the cap row
-    // (titles start inside the left border).
-    let meta = meta_line(app, area.width.saturating_sub(2) as usize);
+    // The meta row rides the bottom rule and spans the card edge to edge.
+    let meta = meta_line(app, area.width as usize);
     app.scroll_btn = scroll_chip_rect(
         &meta,
         Rect::new(
-            area.x + 1,
+            area.x,
             area.y + area.height.saturating_sub(1),
-            area.width.saturating_sub(2),
+            area.width,
             1,
         ),
     );
     // The cap-row glyph rides the right-aligned workspace title with a
-    // trailing space before the corner, so its cell is fixed: `↥` two cells
-    // left of the corner. The hit target adds the margin cell on its left
-    // (Martty's two-cell button).
+    // trailing space before the edge, so its cell is fixed: `↥` two cells
+    // left of the last column. The hit target adds the margin cell on its
+    // right (Martty's two-cell button).
     if area.width > PROMPT_JUMP_BTN_W + 4 {
         app.prompt_jump_btn = Some(Rect::new(
-            area.x + area.width - PROMPT_JUMP_BTN_W - 1,
+            area.x + area.width - PROMPT_JUMP_BTN_W,
             area.y,
             PROMPT_JUMP_BTN_W,
             1,
         ));
     }
     let block = Block::default()
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
+        .borders(Borders::TOP | Borders::BOTTOM)
         .border_style(Style::default().fg(theme.border))
         .title(title)
         .title(workspace)
@@ -2266,15 +2266,24 @@ pub(crate) fn dump_frame(app: &mut App, width: u16, height: u16) -> String {
     out
 }
 
-/// The composer cap row inside a dumped frame: the box's top border, which
+/// The composer cap row inside a dumped frame: the card's top rule, which
 /// carries the left-hand title (feedback / todo) and the workspace on the
-/// right. Tests locate it by the corner glyph — the row has no fixed label
-/// any more, an idle cap is blank.
+/// right. Tests locate it by the `↥` prompt-jump glyph — the row has no fixed
+/// label any more (an idle cap is blank) and, without side borders, no corner
+/// marks the card either.
+#[cfg(test)]
+pub(crate) fn cap_row_index(frame: &str) -> usize {
+    frame
+        .lines()
+        .position(|line| line.contains('↥'))
+        .expect("composer cap row")
+}
+
 #[cfg(test)]
 pub(crate) fn cap_row(frame: &str) -> &str {
     frame
         .lines()
-        .find(|line| line.contains('╭'))
+        .nth(cap_row_index(frame))
         .expect("composer cap row")
 }
 
@@ -2358,7 +2367,7 @@ mod tests {
     }
 
     #[test]
-    fn composer_is_a_rounded_box_surface() {
+    fn composer_is_a_top_ruled_surface_without_side_borders() {
         use ratatui::backend::TestBackend;
         use ratatui::Terminal;
         let mut app = test_app();
@@ -2367,23 +2376,37 @@ mod tests {
         terminal.draw(|f| draw(f, &mut app)).expect("draw frame");
         let buf = terminal.backend().buffer().clone();
         let theme = app.theme;
-        // 80x20: the box is the last thing on screen — rows 13..19, top border
-        // 13 (tip + · workspace), a five-row well, bottom border 19 carrying
-        // the meta row (`╰· Standard … ╯`).
-        assert_eq!(buf[(0, 13)].symbol(), "╭", "top-left corner");
-        assert_eq!(buf[(79, 13)].symbol(), "╮", "top-right corner");
-        assert_eq!(buf[(0, 19)].symbol(), "╰", "bottom-left corner");
-        assert_eq!(buf[(79, 19)].symbol(), "╯", "bottom-right corner");
-        assert_eq!(buf[(4, 13)].bg, theme.panel, "border row on the card");
+        // 80x20: the card is the last thing on screen — rows 13..19, top rule
+        // 13 (tip + · workspace), a five-row well, meta row 19.
+        assert_eq!(
+            buf[(40, 13)].symbol(),
+            "─",
+            "the cap row is the card's top rule"
+        );
+        // No side borders: both edges are the card surface, not a frame line.
+        assert!(
+            buf.content.iter().all(|cell| cell.symbol() != "│"),
+            "the composer draws no left/right border"
+        );
+        for row in 13..20 {
+            for col in [0, 79] {
+                assert_eq!(
+                    buf[(col, row)].bg,
+                    theme.panel,
+                    "({col}, {row}) belongs to the card surface"
+                );
+            }
+        }
+        assert_eq!(buf[(4, 13)].bg, theme.panel, "cap row on the card");
         assert_eq!(buf[(40, 14)].bg, theme.panel, "input well on panel surface");
         assert_eq!(buf[(40, 18)].bg, theme.panel, "well fills the inner rows");
         assert_eq!(
-            buf[(1, 19)].symbol(),
+            buf[(0, 19)].symbol(),
             "·",
-            "meta row rides the bottom border with small dots"
+            "meta row starts at the left edge with small dots"
         );
         // Five well rows above the meta row: the two extra input rows the
-        // composer grew by, with no chrome row sneaking back in below the box.
+        // composer grew by, with no chrome row sneaking back in below the card.
         for row in 14..=18 {
             assert_eq!(
                 buf[(40, row)].bg,
@@ -2419,7 +2442,7 @@ mod tests {
         };
         assert_eq!(prompt(&buf).fg, theme.brand, "idle prompt stays brand blue");
 
-        // Running: the old glow bar must not paint over the left border,
+        // Running: the old glow bar must not paint over the card's edge,
         // and the prompt carries the working state instead (amber).
         app.state = RunState::Running;
         terminal.draw(|f| draw(f, &mut app)).expect("draw frame");
@@ -2430,10 +2453,10 @@ mod tests {
         );
         assert_eq!(
             buf[(0, 16)].symbol(),
-            "│",
-            "the left border column stays a border"
+            " ",
+            "the left edge stays open (no side border)"
         );
-        assert_eq!(buf[(0, 16)].fg, theme.border);
+        assert_eq!(buf[(0, 16)].bg, theme.panel, "the edge belongs to the well");
         assert_eq!(prompt(&buf).fg, theme.warn, "working prompt turns amber");
 
         // Short terminals take the borderless fallback — the bar stayed out
@@ -2988,14 +3011,9 @@ mod tests {
                 "bottom margin: card ends on row {bottom}:\n{frame}"
             );
             // …and the card never covers the composer: its bottom border
-            // stays at least a row above the composer's cap line (the last
-            // rounded top border on screen — the card sits above it).
-            let cap = frame
-                .lines()
-                .collect::<Vec<_>>()
-                .iter()
-                .rposition(|line| line.contains('╭'))
-                .expect("composer cap row");
+            // stays at least a row above the composer's cap line (the
+            // `↥`-bearing top rule — the card sits above it).
+            let cap = cap_row_index(&frame);
             assert!(
                 bottom + 1 < cap,
                 "card ends on row {bottom}, the composer cap row is {cap}:\n{frame}"
