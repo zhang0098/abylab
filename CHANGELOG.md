@@ -10,6 +10,8 @@
 
 ## [Unreleased]
 
+## [0.1.27] - 2026-12-10
+
 - Composer 输入卡片不再绘制左右边框，只保留上下两条横向分隔线；输入区和底部状态行
   现在占满终端宽度。
 - `/new` 新建会话的提示去掉 `· abycore` 后缀，只显示 `· new session`。
@@ -559,7 +561,8 @@
 卡片、markdown、主题包、`@` 文件提及、图片缩略图），一条命令的安装脚本和
 release 流水线。
 
-[Unreleased]: https://github.com/zhang0098/abylab/compare/v0.1.26...HEAD
+[Unreleased]: https://github.com/zhang0098/abylab/compare/v0.1.27...HEAD
+[0.1.27]: https://github.com/zhang0098/abylab/compare/v0.1.26...v0.1.27
 [0.1.26]: https://github.com/zhang0098/abylab/compare/v0.1.25...v0.1.26
 [0.1.25]: https://github.com/zhang0098/abylab/compare/v0.1.24...v0.1.25
 [0.1.24]: https://github.com/zhang0098/abylab/compare/v0.1.23...v0.1.24
