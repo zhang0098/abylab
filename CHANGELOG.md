@@ -10,6 +10,10 @@
 
 ## [Unreleased]
 
+- Composer 输入卡片不再绘制左右边框，只保留上下两条横向分隔线；输入区和底部状态行
+  现在占满终端宽度。
+- `/new` 新建会话的提示去掉 `· abycore` 后缀，只显示 `· new session`。
+
 ## [0.1.26] - 2026-12-10
 
 - TUI 和 `abylab ask` 现在通过 OSC 7501（Program Status Protocol）向终端上报状态：支持该协议

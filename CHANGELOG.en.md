@@ -11,6 +11,12 @@ uninstall) live in
 
 ## [Unreleased]
 
+- The composer card no longer draws left and right borders: only the top and
+  bottom rules remain, so the input well and the meta row span the full
+  terminal width.
+- The `/new` confirmation no longer appends the `· abycore` suffix; it reads
+  `· new session`.
+
 ## [0.1.26] - 2026-12-10
 
 - The TUI and `abylab ask` now report their status to the terminal with OSC 7501
