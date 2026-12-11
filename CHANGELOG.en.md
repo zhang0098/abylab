@@ -11,6 +11,9 @@ uninstall) live in
 
 ## [Unreleased]
 
+- The composer's cap row now carries `· abylab` instead of `abylab.ai`, so the
+  mark no longer spells out the domain.
+
 ## [0.1.27] - 2026-12-10
 
 - The composer card no longer draws left and right borders: only the top and

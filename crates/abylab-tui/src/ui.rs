@@ -1032,8 +1032,8 @@ struct CapLine {
 /// Priority: transient action feedback (a few seconds) → the live todo
 /// checklist → the brand mark. The rotating usage hints that used to fall
 /// through here are gone (`/keys` and `/help` carry them), so an idle cap line
-/// carries the site on the box's top-left, where a window title would sit; a
-/// tip or a checklist takes the row while it is up.
+/// carries the brand mark on the box's top-left, where a window title would
+/// sit; a tip or a checklist takes the row while it is up.
 fn cap_line(app: &App) -> CapLine {
     let theme = app.theme;
     if let Some((text, _)) = &app.tip {
@@ -1055,9 +1055,9 @@ fn cap_line(app: &App) -> CapLine {
         line: Line::from(vec![
             Span::raw(" "),
             // The pale chrome tone the model id wears on the other end of the
-            // box (`status_right`). The site is a mark, not a state, so it
+            // box (`status_right`). The brand is a mark, not a state, so it
             // never takes the brand accent.
-            Span::styled("abylab.ai", Style::default().fg(theme.fg_tertiary)),
+            Span::styled("· abylab", Style::default().fg(theme.fg_tertiary)),
             Span::raw(" "),
         ]),
         chip: None,
@@ -4186,17 +4186,17 @@ mod tests {
         );
     }
 
-    /// The idle cap row carries the site on the box's top-left, in the row's
-    /// dim chrome tone; a tip takes the row while it is up, and the brand
+    /// The idle cap row carries the brand mark on the box's top-left, in the
+    /// row's dim chrome tone; a tip takes the row while it is up, and the brand
     /// comes back when it expires.
     #[test]
     fn the_idle_cap_row_carries_the_brand_mark() {
         let mut app = test_app();
         let frame = dump_frame(&mut app, 80, 20);
         let cap = cap_row(&frame);
-        assert!(cap.contains("abylab.ai"), "brand on the cap row: {cap}");
+        assert!(cap.contains("· abylab"), "brand on the cap row: {cap}");
         assert!(
-            cap.find("abylab.ai").unwrap() < cap.find("· /tmp").unwrap(),
+            cap.find("· abylab").unwrap() < cap.find("· /tmp").unwrap(),
             "the brand leads the row, the workspace keeps the right: {cap}"
         );
         let mark = cap_line(&app);
@@ -4204,7 +4204,7 @@ mod tests {
             .line
             .spans
             .iter()
-            .find(|span| span.content.contains("abylab.ai"))
+            .find(|span| span.content.contains("· abylab"))
             .expect("brand span");
         assert_eq!(
             brand.style.fg,
@@ -4217,7 +4217,7 @@ mod tests {
         let cap = cap_row(&frame);
         assert!(cap.contains("image staged"), "{cap}");
         assert!(
-            !cap.contains("abylab.ai"),
+            !cap.contains("· abylab"),
             "a tip takes the whole left title: {cap}"
         );
     }
