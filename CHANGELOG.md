@@ -10,6 +10,8 @@
 
 ## [Unreleased]
 
+## [0.1.28] - 2026-12-11
+
 - 输入框顶栏的品牌标记从 `abylab.ai` 换成 `· abylab`，不再带域名后缀。
 - 顶栏这个 `· abylab` 的圆点落在卡片第一列，和底部 `· 完全访问` 的圆点对齐。
 - 退出后打印的提示紧凑成四行，全部左对齐、不带空行和冒号标签：首行
@@ -571,7 +573,8 @@
 卡片、markdown、主题包、`@` 文件提及、图片缩略图），一条命令的安装脚本和
 release 流水线。
 
-[Unreleased]: https://github.com/zhang0098/abylab/compare/v0.1.27...HEAD
+[Unreleased]: https://github.com/zhang0098/abylab/compare/v0.1.28...HEAD
+[0.1.28]: https://github.com/zhang0098/abylab/compare/v0.1.27...v0.1.28
 [0.1.27]: https://github.com/zhang0098/abylab/compare/v0.1.26...v0.1.27
 [0.1.26]: https://github.com/zhang0098/abylab/compare/v0.1.25...v0.1.26
 [0.1.25]: https://github.com/zhang0098/abylab/compare/v0.1.24...v0.1.25
