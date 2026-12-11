@@ -15,7 +15,7 @@ use crossterm::event::{
     Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use ratatui::layout::Rect;
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use unicode_width::UnicodeWidthChar;
 
 use crate::bus::{
     permission_ask_default_sel, AppEvent, Cmd, CtlEvent, PermissionAskOption, PermissionAskReply,
@@ -3114,16 +3114,14 @@ impl App {
     }
 
     /// Map a screen cell to a well-local `(row, col)` in the same coordinates
-    /// as [`ComposerEditor::screen_to_char`] (prompt column and the well's
-    /// viewport scroll applied), clamped into the visible text area.
+    /// as [`ComposerEditor::screen_to_char`] (the well's viewport scroll
+    /// applied), clamped into the visible text area.
     fn input_cell_at(&self, col: u16, row: u16) -> (usize, usize) {
         let a = self.composer_area;
-        let prompt = "❯ ".width() as u16;
         let rel_row = (row.saturating_sub(a.y) as usize)
             .min(a.height.saturating_sub(1) as usize)
             .saturating_add(self.input_top);
-        let rel_col = (col.saturating_sub(a.x.saturating_add(prompt)) as usize)
-            .min(self.input_avail().saturating_sub(1));
+        let rel_col = (col.saturating_sub(a.x) as usize).min(self.input_avail().saturating_sub(1));
         (rel_row, rel_col)
     }
 
@@ -7469,24 +7467,24 @@ mod selection_tests {
     fn clicking_and_dragging_in_the_well_places_the_caret_and_selects() {
         let mut app = test_app();
         app.input.set("hello world".into());
-        // The well: rows 10..13, prompt "❯ " in columns 0..2.
+        // The well: rows 10..13, the draft starting in column 0.
         app.composer_area = Rect::new(0, 10, 40, 3);
         app.composer_wrap_width = 38;
 
         // Click on the 4th text column → char 3 (right of "hel").
         app.handle_mouse(MouseEvent {
             kind: MouseEventKind::Down(MouseButton::Left),
-            column: 5,
+            column: 3,
             row: 10,
             modifiers: KeyModifiers::NONE,
         });
         assert_eq!(app.input.cursor_char(), 3, "the caret follows the click");
         assert!(app.input_selecting, "the click arms a drag");
 
-        // Drag right to the 10th text column (cell 11 - prompt 2), inclusive.
+        // Drag right to the 10th text column (cell 9), inclusive.
         app.handle_mouse(MouseEvent {
             kind: MouseEventKind::Drag(MouseButton::Left),
-            column: 11,
+            column: 9,
             row: 10,
             modifiers: KeyModifiers::NONE,
         });
@@ -7499,7 +7497,7 @@ mod selection_tests {
 
         app.handle_mouse(MouseEvent {
             kind: MouseEventKind::Up(MouseButton::Left),
-            column: 11,
+            column: 9,
             row: 10,
             modifiers: KeyModifiers::NONE,
         });
@@ -7534,13 +7532,13 @@ mod selection_tests {
         });
         app.handle_mouse(MouseEvent {
             kind: MouseEventKind::Down(MouseButton::Left),
-            column: 3,
+            column: 1,
             row: 10,
             modifiers: KeyModifiers::NONE,
         });
         app.handle_mouse(MouseEvent {
             kind: MouseEventKind::Up(MouseButton::Left),
-            column: 3,
+            column: 1,
             row: 10,
             modifiers: KeyModifiers::NONE,
         });
