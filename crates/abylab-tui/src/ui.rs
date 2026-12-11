@@ -2,7 +2,7 @@
 
 use std::time::Instant;
 
-use ratatui::layout::{Constraint, Margin, Rect};
+use ratatui::layout::{Constraint, Margin, Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{
@@ -1459,10 +1459,15 @@ fn draw_input(f: &mut Frame, app: &mut App, area: Rect) {
                     .replace("{chord}", chord)
             }
         };
-        // The hint is ghost text one cell right of the caret: the caret block
-        // keeps a cell of its own (an empty well's cursor) instead of boxing
-        // the hint's first glyph. The spacer carries no style of its own, so
-        // the reversed caret reads exactly like the one over a real draft.
+        // The hint is ghost text one cell right of the caret, so the cursor
+        // never boxes the hint's first glyph: the spacer cell carries no style
+        // of its own, and the terminal's cursor sits on it.
+        //
+        // The empty well leaves that cursor to the terminal instead of painting
+        // a reversed cell of its own: a painted block beside the terminal's own
+        // cursor reads as two cursors wherever both end up visible. The draft
+        // path keeps its painted cell — there the cursor sits on a real
+        // character, which no terminal draws twice.
         f.render_widget(
             Paragraph::new(Line::from(vec![
                 Span::raw(" "),
@@ -1476,7 +1481,9 @@ fn draw_input(f: &mut Frame, app: &mut App, area: Rect) {
             area,
         );
         if composer_owns_cursor {
-            paint_caret(f, area.x, area.y);
+            // One cursor, drawn by the terminal: `draw` shows the hardware
+            // cursor exactly here and hides it again on any other frame.
+            f.set_cursor_position(Position::new(area.x, area.y));
             app.caret_cell = Some((area.x, area.y));
         }
         return;
@@ -4139,17 +4146,33 @@ mod tests {
         );
     }
 
-    /// The empty well's caret owns its cell: the ghost hint starts one column
-    /// right of it, so the reversed block never boxes the hint's first glyph.
+    /// The empty well parks the terminal's own cursor on the spacer cell: one
+    /// cursor, and the ghost hint starts one column right of it, so the cursor
+    /// never boxes the hint's first glyph.
     #[test]
-    fn the_empty_well_caret_does_not_sit_on_the_hint() {
+    fn the_empty_well_hands_its_caret_to_the_terminal() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
         let mut app = test_app();
-        let frame = dump_frame(&mut app, 80, 20);
-        let (col, row) = app.caret_cell.expect("the empty well shows a caret");
+        let backend = TestBackend::new(80, 20);
+        let mut terminal = Terminal::new(backend).expect("test terminal");
+        terminal.draw(|f| draw(f, &mut app)).expect("draw frame");
+        let (col, row) = app.caret_cell.expect("the empty well parks a cursor");
+        let backend = terminal.backend();
+        assert!(
+            backend.cursor_visible(),
+            "the empty well leaves one cursor on screen: the terminal's"
+        );
+        assert_eq!(
+            backend.cursor_position(),
+            Position::new(col, row),
+            "the terminal cursor sits on the caret cell"
+        );
         assert_eq!(
             row, app.composer_area.y,
             "the caret rides the well's first row"
         );
+        let frame = dump_frame(&mut app, 80, 20);
         let line = frame.lines().nth(row as usize).expect("caret row");
         let at = col as usize;
         let hint_first = app
@@ -4164,10 +4187,10 @@ mod tests {
             "the hint follows the caret: {line}"
         );
         assert!(
-            cell_style(&mut app, 80, 20, col, row)
+            !cell_style(&mut app, 80, 20, col, row)
                 .add_modifier
                 .contains(Modifier::REVERSED),
-            "the caret is painted"
+            "the empty well paints no block of its own"
         );
     }
 

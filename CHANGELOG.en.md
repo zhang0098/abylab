@@ -20,6 +20,9 @@ uninstall) live in
   `resume it later`, `abylab --session-id <id>` and
   `or pick it with /resume in the app`. The resume command still sits alone on
   its line.
+- An empty well hands its caret to the terminal (it used to paint a reversed
+  cell): the painted block and the terminal's own cursor could both show up and
+  read as two cursors. A draft keeps the painted cursor.
 - The well no longer draws the `❯` prompt glyph: the draft starts in the
   card's first column. The working/idle state now rides the dot of that
   `· abylab` mark — brand blue when idle, amber during a turn — where the
