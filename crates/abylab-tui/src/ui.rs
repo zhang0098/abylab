@@ -2,7 +2,7 @@
 
 use std::time::Instant;
 
-use ratatui::layout::{Constraint, Margin, Rect};
+use ratatui::layout::{Constraint, Margin, Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{
@@ -41,8 +41,7 @@ fn composer_height(height: u16) -> u16 {
 fn resolved_composer_height(area: Rect, app: &App) -> u16 {
     let minimum = composer_height(area.height);
     let inner_width = area.width.saturating_sub(2);
-    let prompt_width = "❯ ".width() as u16;
-    let wrap_width = inner_width.saturating_sub(prompt_width).max(1) as usize;
+    let wrap_width = inner_width.max(1) as usize;
     // Auto: half the screen, ≤ 14 — the conversation keeps the rest.
     let maximum = (area.height / 2).max(minimum).min(14);
     let desired = app
@@ -489,8 +488,9 @@ fn draw_agent_rail(f: &mut Frame, app: &App, area: Rect) {
 
 /// The composer card for short terminals (no cap row fits): a borderless
 /// tinted surface (panel bg) that owns the status row and the input well.
-/// The amber prompt owns the working indicator (the old brand-blue edge bar
-/// is gone, issue #27). Tall enough terminals get `draw_composer_box`
+/// With no cap row there is no brand dot either, so this card leaves the run
+/// state to the transcript's state line (issue #27 removed the edge bar, and
+/// the prompt glyph is gone). Tall enough terminals get `draw_composer_box`
 /// instead — the same surface bounded by a cap rule and a meta rule, open on
 /// both sides.
 fn draw_composer(f: &mut Frame, app: &mut App, area: Rect) {
@@ -518,7 +518,7 @@ fn draw_composer(f: &mut Frame, app: &mut App, area: Rect) {
     app.att_chips.clear();
     app.att_thumbs.clear();
     let well = Rect::new(inner.x, inner.y, inner.width, inner.height - 1);
-    app.composer_wrap_width = inner.width.saturating_sub("❯ ".width() as u16).max(1) as usize;
+    app.composer_wrap_width = inner.width.max(1) as usize;
     draw_input(f, app, well);
     draw_meta_row(
         f,
@@ -1032,8 +1032,8 @@ struct CapLine {
 /// Priority: transient action feedback (a few seconds) → the live todo
 /// checklist → the brand mark. The rotating usage hints that used to fall
 /// through here are gone (`/keys` and `/help` carry them), so an idle cap line
-/// carries the site on the box's top-left, where a window title would sit; a
-/// tip or a checklist takes the row while it is up.
+/// carries the brand mark on the box's top-left, where a window title would
+/// sit; a tip or a checklist takes the row while it is up.
 fn cap_line(app: &App) -> CapLine {
     let theme = app.theme;
     if let Some((text, _)) = &app.tip {
@@ -1051,13 +1051,23 @@ fn cap_line(app: &App) -> CapLine {
         return plan_line(app, plan);
     }
 
+    // The dot is the card's state light: brand blue while the session sits
+    // idle, amber while a turn runs (issue #27 — the prompt glyph that used
+    // to carry this is gone). The name stays in the pale chrome tone the
+    // model id wears on the other end of the box (`status_right`): it is a
+    // mark, not a state.
+    let dot = if matches!(app.state, RunState::Idle) {
+        theme.brand
+    } else {
+        theme.warn
+    };
     CapLine {
         line: Line::from(vec![
-            Span::raw(" "),
-            // The pale chrome tone the model id wears on the other end of the
-            // box (`status_right`). The site is a mark, not a state, so it
-            // never takes the brand accent.
-            Span::styled("abylab.ai", Style::default().fg(theme.fg_tertiary)),
+            // No lead pad: the dot sits in the card's first cell, the column
+            // the meta row's `· Full access` bullet already owns. A one-cell
+            // indent read as a wobble against it.
+            Span::styled("·", Style::default().fg(dot).add_modifier(Modifier::BOLD)),
+            Span::styled(" abylab", Style::default().fg(theme.fg_tertiary)),
             Span::raw(" "),
         ]),
         chip: None,
@@ -1249,8 +1259,8 @@ fn ellipsize_line(line: Line<'static>, max_width: usize, style: Style) -> Line<'
 /// rules, with no left or right border: the cap row doubles as the top rule
 /// (the tip line, plus the right-aligned · workspace title) and the meta row
 /// rides the bottom rule — the input well owns every inner row and spans the
-/// whole width. The amber prompt owns the working indicator (the old brand
-/// glow that replaced the left border is gone, issue #27).
+/// whole width. The cap row's brand dot owns the working indicator (the old
+/// brand glow that replaced the left border is gone, issue #27).
 fn draw_composer_box(f: &mut Frame, app: &mut App, area: Rect) {
     let theme = app.theme;
     let workspace = workspace_cap_title(app, area.width as usize);
@@ -1304,14 +1314,14 @@ fn draw_composer_box(f: &mut Frame, app: &mut App, area: Rect) {
         return;
     }
 
-    // Running state is painted by the prompt tint alone — no edge bar
-    // replaces the left border (issue #27).
+    // Running state is painted by the cap row's brand dot alone — no edge
+    // bar replaces the left border (issue #27).
 
     // Draft first: the well owns every inner row — the meta row lives on
     // the bottom border.
     app.att_chips.clear();
     app.att_thumbs.clear();
-    app.composer_wrap_width = inner.width.saturating_sub("❯ ".width() as u16).max(1) as usize;
+    app.composer_wrap_width = inner.width.max(1) as usize;
     draw_input(f, app, inner);
 }
 
@@ -1408,8 +1418,9 @@ fn draw_attachment_preview(f: &mut Frame, app: &mut App, composer: Rect, screen:
 /// Inline `[image n]` tokens render as chips (no icon — the token itself is
 /// the chip) and their screen rects land in `app.att_chips` for hover.
 ///
-/// The draft itself is a `ratatui-textarea` widget rendered in the columns
-/// right of the prompt; the wrap layout mirror (`ComposerEditor::layout`)
+/// The draft itself is a `ratatui-textarea` widget rendered from the card's
+/// first column (no prompt glyph: the cap row's brand dot carries the
+/// working state); the wrap layout mirror (`ComposerEditor::layout`)
 /// drives chip restyling, and the caret cell, and
 /// `ComposerEditor::update_scroll_top` keeps the mirrored scroll offset in
 /// lockstep with the widget's own viewport.
@@ -1427,15 +1438,6 @@ fn draw_input(f: &mut Frame, app: &mut App, area: Rect) {
     if area.width < 4 || area.height == 0 {
         return;
     }
-    let prompt = "❯ ";
-    let pw = prompt.width();
-    // The prompt carries the working indicator that used to be the brand
-    // glow bar: amber while working, brand blue when idle (issue #27).
-    let working = !matches!(app.state, RunState::Idle);
-    let prompt_style = Style::default()
-        .fg(if working { theme.warn } else { theme.brand })
-        .add_modifier(Modifier::BOLD);
-
     if app.input.is_empty() {
         let placeholder = match app.state {
             RunState::Idle => app
@@ -1457,13 +1459,17 @@ fn draw_input(f: &mut Frame, app: &mut App, area: Rect) {
                     .replace("{chord}", chord)
             }
         };
-        // The hint is ghost text one cell right of the caret: the caret block
-        // keeps a cell of its own (an empty well's cursor) instead of boxing
-        // the hint's first glyph. The spacer carries no style of its own, so
-        // the reversed caret reads exactly like the one over a real draft.
+        // The hint is ghost text one cell right of the caret, so the cursor
+        // never boxes the hint's first glyph: the spacer cell carries no style
+        // of its own, and the terminal's cursor sits on it.
+        //
+        // The empty well leaves that cursor to the terminal instead of painting
+        // a reversed cell of its own: a painted block beside the terminal's own
+        // cursor reads as two cursors wherever both end up visible. The draft
+        // path keeps its painted cell — there the cursor sits on a real
+        // character, which no terminal draws twice.
         f.render_widget(
             Paragraph::new(Line::from(vec![
-                Span::styled(prompt.to_string(), prompt_style),
                 Span::raw(" "),
                 Span::styled(
                     placeholder.to_string(),
@@ -1475,8 +1481,10 @@ fn draw_input(f: &mut Frame, app: &mut App, area: Rect) {
             area,
         );
         if composer_owns_cursor {
-            paint_caret(f, area.x + pw as u16, area.y);
-            app.caret_cell = Some((area.x + pw as u16, area.y));
+            // One cursor, drawn by the terminal: `draw` shows the hardware
+            // cursor exactly here and hides it again on any other frame.
+            f.set_cursor_position(Position::new(area.x, area.y));
+            app.caret_cell = Some((area.x, area.y));
         }
         return;
     }
@@ -1488,30 +1496,14 @@ fn draw_input(f: &mut Frame, app: &mut App, area: Rect) {
         Style::default().fg(theme.fg)
     };
 
-    let avail = (area.width as usize).saturating_sub(pw).max(1);
+    let avail = (area.width as usize).max(1);
 
-    // Prompt column: "❯ " on the first row, blank continuation rows keep
-    // the wrapped draft aligned with the first line.
-    {
-        let b = f.buffer_mut();
-        b.set_string(area.x, area.y, prompt, prompt_style);
-        for i in 1..area.height {
-            b.set_string(area.x, area.y + i, " ".repeat(pw), Style::default());
-        }
-    }
-
-    // The widget renders into the columns right of the prompt; its wrap
-    // width is exactly `avail`. The caret is the widget's own reversed
-    // cursor cell: it rides the frame diff like any other cell, so scroll
-    // redraws can never blink it (the old hardware cursor was hidden for
-    // the whole diff write). While an overlay owns input, the composer
-    // shows no caret at all.
-    let text_area = Rect::new(
-        area.x + pw as u16,
-        area.y,
-        area.width - pw as u16,
-        area.height,
-    );
+    // The widget owns the whole well: its wrap width is exactly `avail`. The
+    // caret is the widget's own reversed cursor cell: it rides the frame diff
+    // like any other cell, so scroll redraws can never blink it (the old
+    // hardware cursor was hidden for the whole diff write). While an overlay
+    // owns input, the composer shows no caret at all.
+    let text_area = area;
     {
         let ta = app.input.textarea_mut();
         ta.set_style(style);
@@ -2418,10 +2410,11 @@ mod tests {
         assert_eq!(buf[(4, 9)].bg, theme.bg, "chat keeps the base background");
     }
 
-    /// Issue #27: the running state is the amber prompt alone — no brand
-    /// `▎` edge bar replaces the composer border.
+    /// Issue #27: the running state is the cap row's brand dot alone — no
+    /// brand `▎` edge bar replaces the composer border, and the well carries
+    /// no prompt glyph to tint.
     #[test]
-    fn composer_glow_bar_is_gone_and_the_prompt_tints_while_working() {
+    fn composer_glow_bar_is_gone_and_the_brand_dot_tints_while_working() {
         use ratatui::backend::TestBackend;
         use ratatui::Terminal;
         let mut app = test_app();
@@ -2430,20 +2423,19 @@ mod tests {
         let mut terminal = Terminal::new(backend).expect("test terminal");
         let theme = app.theme;
 
-        // Idle: brand-blue prompt on a plain rounded border.
+        // Idle: brand-blue dot on the card's first cell.
         terminal.draw(|f| draw(f, &mut app)).expect("draw frame");
         let buf = terminal.backend().buffer().clone();
-        let prompt = |buf: &ratatui::buffer::Buffer| {
-            buf.content
-                .iter()
-                .find(|cell| cell.symbol() == "❯")
-                .expect("composer prompt")
-                .clone()
-        };
-        assert_eq!(prompt(&buf).fg, theme.brand, "idle prompt stays brand blue");
+        assert!(
+            buf.content.iter().all(|cell| cell.symbol() != "❯"),
+            "the well draws no prompt glyph"
+        );
+        let cap_row = 13;
+        assert_eq!(buf[(0, cap_row)].symbol(), "·", "the dot leads the cap row");
+        assert_eq!(buf[(0, cap_row)].fg, theme.brand, "idle dot is brand blue");
 
-        // Running: the old glow bar must not paint over the card's edge,
-        // and the prompt carries the working state instead (amber).
+        // Running: the old glow bar must not paint over the card's edge, and
+        // the dot carries the working state instead (amber).
         app.state = RunState::Running;
         terminal.draw(|f| draw(f, &mut app)).expect("draw frame");
         let buf = terminal.backend().buffer().clone();
@@ -2457,7 +2449,7 @@ mod tests {
             "the left edge stays open (no side border)"
         );
         assert_eq!(buf[(0, 16)].bg, theme.panel, "the edge belongs to the well");
-        assert_eq!(prompt(&buf).fg, theme.warn, "working prompt turns amber");
+        assert_eq!(buf[(0, cap_row)].fg, theme.warn, "working dot turns amber");
 
         // Short terminals take the borderless fallback — the bar stayed out
         // of that card too (cap_h is 0 below 16 rows).
@@ -3206,7 +3198,7 @@ mod tests {
         terminal.draw(|f| draw(f, &mut app)).expect("draw frame");
 
         let buf = terminal.backend().buffer().clone();
-        let x = area.x + 2; // the "❯ " prompt column
+        let x = area.x; // the draft starts in the card's first column
         for col in 1..=4u16 {
             let cell = &buf[(x + col, area.y)];
             assert!(
@@ -4149,22 +4141,38 @@ mod tests {
         let _ = dump_frame(&mut app, 60, 20);
         assert_eq!(
             app.caret_cell,
-            Some((app.composer_area.x + 2, app.composer_area.y)),
+            Some((app.composer_area.x, app.composer_area.y)),
             "the composer keeps its caret once the dialog is gone"
         );
     }
 
-    /// The empty well's caret owns its cell: the ghost hint starts one column
-    /// right of it, so the reversed block never boxes the hint's first glyph.
+    /// The empty well parks the terminal's own cursor on the spacer cell: one
+    /// cursor, and the ghost hint starts one column right of it, so the cursor
+    /// never boxes the hint's first glyph.
     #[test]
-    fn the_empty_well_caret_does_not_sit_on_the_hint() {
+    fn the_empty_well_hands_its_caret_to_the_terminal() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
         let mut app = test_app();
-        let frame = dump_frame(&mut app, 80, 20);
-        let (col, row) = app.caret_cell.expect("the empty well shows a caret");
+        let backend = TestBackend::new(80, 20);
+        let mut terminal = Terminal::new(backend).expect("test terminal");
+        terminal.draw(|f| draw(f, &mut app)).expect("draw frame");
+        let (col, row) = app.caret_cell.expect("the empty well parks a cursor");
+        let backend = terminal.backend();
+        assert!(
+            backend.cursor_visible(),
+            "the empty well leaves one cursor on screen: the terminal's"
+        );
+        assert_eq!(
+            backend.cursor_position(),
+            Position::new(col, row),
+            "the terminal cursor sits on the caret cell"
+        );
         assert_eq!(
             row, app.composer_area.y,
             "the caret rides the well's first row"
         );
+        let frame = dump_frame(&mut app, 80, 20);
         let line = frame.lines().nth(row as usize).expect("caret row");
         let at = col as usize;
         let hint_first = app
@@ -4179,32 +4187,43 @@ mod tests {
             "the hint follows the caret: {line}"
         );
         assert!(
-            cell_style(&mut app, 80, 20, col, row)
+            !cell_style(&mut app, 80, 20, col, row)
                 .add_modifier
                 .contains(Modifier::REVERSED),
-            "the caret is painted"
+            "the empty well paints no block of its own"
         );
     }
 
-    /// The idle cap row carries the site on the box's top-left, in the row's
-    /// dim chrome tone; a tip takes the row while it is up, and the brand
-    /// comes back when it expires.
+    /// The idle cap row carries the brand mark on the box's top-left: the dot
+    /// is the state light, the name stays in the row's dim chrome tone; a tip
+    /// takes the row while it is up, and the brand comes back when it expires.
     #[test]
     fn the_idle_cap_row_carries_the_brand_mark() {
         let mut app = test_app();
         let frame = dump_frame(&mut app, 80, 20);
         let cap = cap_row(&frame);
-        assert!(cap.contains("abylab.ai"), "brand on the cap row: {cap}");
+        assert!(cap.contains("· abylab"), "brand on the cap row: {cap}");
         assert!(
-            cap.find("abylab.ai").unwrap() < cap.find("· /tmp").unwrap(),
+            cap.find("· abylab").unwrap() < cap.find("· /tmp").unwrap(),
             "the brand leads the row, the workspace keeps the right: {cap}"
         );
         let mark = cap_line(&app);
+        let dot = mark
+            .line
+            .spans
+            .first()
+            .filter(|span| span.content == "·")
+            .expect("brand dot span");
+        assert_eq!(
+            dot.style.fg,
+            Some(app.theme.brand),
+            "an idle session lights the dot brand blue"
+        );
         let brand = mark
             .line
             .spans
             .iter()
-            .find(|span| span.content.contains("abylab.ai"))
+            .find(|span| span.content.contains("abylab"))
             .expect("brand span");
         assert_eq!(
             brand.style.fg,
@@ -4217,8 +4236,33 @@ mod tests {
         let cap = cap_row(&frame);
         assert!(cap.contains("image staged"), "{cap}");
         assert!(
-            !cap.contains("abylab.ai"),
+            !cap.contains("· abylab"),
             "a tip takes the whole left title: {cap}"
+        );
+    }
+
+    /// The brand bullet and the meta row's permission bullet share the card's
+    /// first cell, so the two dots stack down one margin instead of wobbling a
+    /// column apart.
+    #[test]
+    fn the_brand_dot_lines_up_with_the_meta_row_bullet() {
+        let mut app = test_app();
+        let frame = dump_frame(&mut app, 80, 20);
+        let mut bullets = frame.lines().filter(|line| line.starts_with('·'));
+        let brand = bullets.next().expect("the brand bullet leads the card");
+        let meta = bullets.next().expect("the meta row opens with its bullet");
+        assert!(
+            brand.starts_with("· abylab"),
+            "brand in the first cell: {brand}"
+        );
+        assert!(
+            bullets.next().is_none(),
+            "only the two bullets sit in column 0: {frame}"
+        );
+        assert_eq!(
+            frame.lines().rfind(|line| !line.is_empty()),
+            Some(meta),
+            "the meta bullet is the card's bottom row: {meta}"
         );
     }
 

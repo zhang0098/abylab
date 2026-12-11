@@ -15,7 +15,7 @@ use crossterm::event::{
     Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use ratatui::layout::Rect;
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use unicode_width::UnicodeWidthChar;
 
 use crate::bus::{
     permission_ask_default_sel, AppEvent, Cmd, CtlEvent, PermissionAskOption, PermissionAskReply,
@@ -1337,6 +1337,10 @@ impl App {
     /// way to it. The command sits alone on its line, so selecting that line
     /// copies the command and nothing else.
     ///
+    /// Four flush-left lines, no blank rows and no colon labels: the band is
+    /// the last thing a leaving terminal prints, so it reads as one block
+    /// rather than three paragraphs with their own air.
+    ///
     /// The id is the one on screen at exit — a `/resume` switch moves it — so a
     /// session entered mid-run is the one named. Both routes need the launch's
     /// workspace and session root: resume from the same directory, or use
@@ -1345,12 +1349,14 @@ impl App {
         let id = &self.session_id;
         match self.locale {
             Locale::En => format!(
-                "abylab · session closed · {id}\n\nResume it later:\n\
-                 abylab --session-id {id}\n\nOr pick it with /resume in the app"
+                "abylab · session closed · {id}\nresume it later\n\
+                 abylab --session-id {id}\n\
+                 or pick it with /resume in the app"
             ),
             Locale::Zh => format!(
-                "abylab · 会话已结束 · {id}\n\n下次继续：\n\
-                 abylab --session-id {id}\n\n或在程序里用 /resume 选择"
+                "abylab · 会话已结束 · {id}\n下次继续\n\
+                 abylab --session-id {id}\n\
+                 或在程序里用 /resume 选择"
             ),
         }
     }
@@ -3114,16 +3120,14 @@ impl App {
     }
 
     /// Map a screen cell to a well-local `(row, col)` in the same coordinates
-    /// as [`ComposerEditor::screen_to_char`] (prompt column and the well's
-    /// viewport scroll applied), clamped into the visible text area.
+    /// as [`ComposerEditor::screen_to_char`] (the well's viewport scroll
+    /// applied), clamped into the visible text area.
     fn input_cell_at(&self, col: u16, row: u16) -> (usize, usize) {
         let a = self.composer_area;
-        let prompt = "❯ ".width() as u16;
         let rel_row = (row.saturating_sub(a.y) as usize)
             .min(a.height.saturating_sub(1) as usize)
             .saturating_add(self.input_top);
-        let rel_col = (col.saturating_sub(a.x.saturating_add(prompt)) as usize)
-            .min(self.input_avail().saturating_sub(1));
+        let rel_col = (col.saturating_sub(a.x) as usize).min(self.input_avail().saturating_sub(1));
         (rel_row, rel_col)
     }
 
@@ -6901,8 +6905,9 @@ mod resume_tests {
 
     /// Leaving prints the session that was on screen — a `/resume` switch moves
     /// the id — plus the two ways back, in the interface language. No rules
-    /// frame the band: the notice is plain lines. The resume command sits alone
-    /// on its line, so selecting that line copies the command and nothing else.
+    /// frame the band and no blank rows break it: four lines, all flush left.
+    /// The resume command sits alone on its line, so selecting that line copies
+    /// the command and nothing else.
     #[test]
     fn the_exit_notice_names_the_session_and_the_way_back() {
         let root = tmp_root("exit-notice");
@@ -6923,6 +6928,17 @@ mod resume_tests {
                 "the resume command is alone on its line: {notice}"
             );
             assert!(notice.contains("/resume"), "{notice}");
+            assert_eq!(
+                notice.lines().count(),
+                4,
+                "the band is four lines, no blank rows: {notice}"
+            );
+            for line in notice.lines() {
+                assert!(
+                    !line.trim().is_empty() && line.trim_start() == line,
+                    "every line is flush left: {line:?}"
+                );
+            }
         }
     }
 
@@ -7469,24 +7485,24 @@ mod selection_tests {
     fn clicking_and_dragging_in_the_well_places_the_caret_and_selects() {
         let mut app = test_app();
         app.input.set("hello world".into());
-        // The well: rows 10..13, prompt "❯ " in columns 0..2.
+        // The well: rows 10..13, the draft starting in column 0.
         app.composer_area = Rect::new(0, 10, 40, 3);
         app.composer_wrap_width = 38;
 
         // Click on the 4th text column → char 3 (right of "hel").
         app.handle_mouse(MouseEvent {
             kind: MouseEventKind::Down(MouseButton::Left),
-            column: 5,
+            column: 3,
             row: 10,
             modifiers: KeyModifiers::NONE,
         });
         assert_eq!(app.input.cursor_char(), 3, "the caret follows the click");
         assert!(app.input_selecting, "the click arms a drag");
 
-        // Drag right to the 10th text column (cell 11 - prompt 2), inclusive.
+        // Drag right to the 10th text column (cell 9), inclusive.
         app.handle_mouse(MouseEvent {
             kind: MouseEventKind::Drag(MouseButton::Left),
-            column: 11,
+            column: 9,
             row: 10,
             modifiers: KeyModifiers::NONE,
         });
@@ -7499,7 +7515,7 @@ mod selection_tests {
 
         app.handle_mouse(MouseEvent {
             kind: MouseEventKind::Up(MouseButton::Left),
-            column: 11,
+            column: 9,
             row: 10,
             modifiers: KeyModifiers::NONE,
         });
@@ -7534,13 +7550,13 @@ mod selection_tests {
         });
         app.handle_mouse(MouseEvent {
             kind: MouseEventKind::Down(MouseButton::Left),
-            column: 3,
+            column: 1,
             row: 10,
             modifiers: KeyModifiers::NONE,
         });
         app.handle_mouse(MouseEvent {
             kind: MouseEventKind::Up(MouseButton::Left),
-            column: 3,
+            column: 1,
             row: 10,
             modifiers: KeyModifiers::NONE,
         });

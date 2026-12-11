@@ -11,6 +11,23 @@ uninstall) live in
 
 ## [Unreleased]
 
+- The composer's cap row now carries `· abylab` instead of `abylab.ai`, so the
+  mark no longer spells out the domain.
+- Its dot sits in the card's first column, lined up with the meta row's
+  `· permission` bullet below it.
+- The band printed on exit is four flush-left lines with no blank rows and no
+  colon labels: `abylab · session closed · <session id>`, then
+  `resume it later`, `abylab --session-id <id>` and
+  `or pick it with /resume in the app`. The resume command still sits alone on
+  its line.
+- An empty well hands its caret to the terminal (it used to paint a reversed
+  cell): the painted block and the terminal's own cursor could both show up and
+  read as two cursors. A draft keeps the painted cursor.
+- The well no longer draws the `❯` prompt glyph: the draft starts in the
+  card's first column. The working/idle state now rides the dot of that
+  `· abylab` mark — brand blue when idle, amber during a turn — where the
+  prompt glyph used to tint.
+
 ## [0.1.27] - 2026-12-10
 
 - The composer card no longer draws left and right borders: only the top and
