@@ -55,9 +55,9 @@ fn resolved_composer_height(area: Rect, app: &App) -> u16 {
 pub fn draw(f: &mut Frame, app: &mut App) {
     let area = f.area();
     let theme = app.theme;
-    // The soft caret's screen cell is rebuilt every frame; a frame without
-    // a painted caret (overlay owns input) leaves it `None` and `main`
-    // parks the hidden hardware cursor nowhere.
+    // The caret's screen cell is rebuilt every frame; a frame with no text
+    // field focused (an overlay owns input) leaves it `None`, so ratatui
+    // hides the hardware cursor for that frame.
     app.caret_cell = None;
     // Same for the cap row's mouse-only hit targets: only a frame that draws
     // them may leave a target behind.
@@ -1421,15 +1421,15 @@ fn draw_attachment_preview(f: &mut Frame, app: &mut App, composer: Rect, screen:
 /// The draft itself is a `ratatui-textarea` widget rendered from the card's
 /// first column (no prompt glyph: the cap row's brand dot carries the
 /// working state); the wrap layout mirror (`ComposerEditor::layout`)
-/// drives chip restyling, and the caret cell, and
+/// drives chip restyling and the caret cell, and
 /// `ComposerEditor::update_scroll_top` keeps the mirrored scroll offset in
 /// lockstep with the widget's own viewport.
 fn draw_input(f: &mut Frame, app: &mut App, area: Rect) {
     let theme = app.theme;
     // A modal card owns the keyboard while it is up: every key goes to it
     // (`App::handle_key_inner` checks the cards ahead of the draft), so the
-    // composer paints no caret. The card that does own the input — the
-    // question dialog's Other field — paints its own (see
+    // composer leaves the hardware cursor alone. The card that does own the
+    // input — the question dialog's Other field — places it itself (see
     // `draw_user_question`).
     let composer_owns_cursor = !app.modal_open();
     // The well's rect is the seam mouse hit-testing reads between frames
@@ -1461,13 +1461,9 @@ fn draw_input(f: &mut Frame, app: &mut App, area: Rect) {
         };
         // The hint is ghost text one cell right of the caret, so the cursor
         // never boxes the hint's first glyph: the spacer cell carries no style
-        // of its own, and the terminal's cursor sits on it.
-        //
-        // The empty well leaves that cursor to the terminal instead of painting
-        // a reversed cell of its own: a painted block beside the terminal's own
-        // cursor reads as two cursors wherever both end up visible. The draft
-        // path keeps its painted cell — there the cursor sits on a real
-        // character, which no terminal draws twice.
+        // of its own, and the terminal's cursor sits on it. Like every other
+        // field, the well leaves the caret to the terminal — never a painted
+        // block, which would read as two cursors beside the terminal's own.
         f.render_widget(
             Paragraph::new(Line::from(vec![
                 Span::raw(" "),
@@ -1481,8 +1477,8 @@ fn draw_input(f: &mut Frame, app: &mut App, area: Rect) {
             area,
         );
         if composer_owns_cursor {
-            // One cursor, drawn by the terminal: `draw` shows the hardware
-            // cursor exactly here and hides it again on any other frame.
+            // One cursor, drawn by the terminal: it shows exactly here and
+            // hides again on any frame without a focused field.
             f.set_cursor_position(Position::new(area.x, area.y));
             app.caret_cell = Some((area.x, area.y));
         }
@@ -1498,20 +1494,14 @@ fn draw_input(f: &mut Frame, app: &mut App, area: Rect) {
 
     let avail = (area.width as usize).max(1);
 
-    // The widget owns the whole well: its wrap width is exactly `avail`. The
-    // caret is the widget's own reversed cursor cell: it rides the frame diff
-    // like any other cell, so scroll redraws can never blink it (the old
-    // hardware cursor was hidden for the whole diff write). While an overlay
-    // owns input, the composer shows no caret at all.
+    // The widget owns the whole well: its wrap width is exactly `avail`. It
+    // must not paint a cursor cell of its own — the terminal draws the caret
+    // on top of the character under it (or on the trailing cell at EOL).
     let text_area = area;
     {
         let ta = app.input.textarea_mut();
         ta.set_style(style);
-        ta.set_cursor_style(if composer_owns_cursor {
-            Style::default().add_modifier(Modifier::REVERSED)
-        } else {
-            Style::default()
-        });
+        ta.set_cursor_style(Style::default());
         f.render_widget(&*ta, text_area);
     }
 
@@ -1600,41 +1590,20 @@ fn draw_input(f: &mut Frame, app: &mut App, area: Rect) {
 
     // `input_top` is the app-side mirror mouse hit-testing reads between
     // frames; `update_scroll_top` above kept it in lockstep this frame.
-    // Track the painted caret cell so `main` can park the hidden hardware
-    // cursor on it after the frame (IME popups anchor there; the frame diff
-    // leaves the cursor wherever its last cell write happened). The widget's
-    // own screen cursor is authoritative — it is the cell the reversed
-    // caret style landed on.
+    // Place the hardware cursor on the widget's own screen cursor — it is
+    // authoritative for the caret cell. The same cell lands in
+    // `app.caret_cell` so `main` can park the cursor there after the kitty
+    // image writers move it, keeping IME popups anchored at the caret.
     if composer_owns_cursor {
         let (row, col) = app.input.screen_cursor();
         let top = app.input.scroll_top;
         if row >= top && row - top < area.height as usize {
-            app.caret_cell = Some((
+            let caret = (
                 text_area.x.saturating_add(col as u16),
                 text_area.y.saturating_add((row - top) as u16),
-            ));
-        }
-    }
-}
-
-/// The caret rendered as buffer cells instead of the terminal's hardware
-/// cursor: a steady reversed block that moves atomically with the frame
-/// diff. The hardware cursor had to be hidden for the whole diff write and
-/// re-shown at frame end, so any scroll-heavy redraw (streaming auto-follow,
-/// user scrolling) held it off long enough to blink the input caret; as
-/// buffer cells it can never flicker or teleport, and the terminal cursor
-/// stays hidden for the whole session. Wide graphemes cover both cells.
-fn paint_caret(f: &mut Frame, x: u16, y: u16) {
-    let buf = f.buffer_mut();
-    let style = Style::default().add_modifier(Modifier::REVERSED);
-    let Some(cell) = buf.cell_mut((x, y)) else {
-        return;
-    };
-    let wide = UnicodeWidthStr::width(cell.symbol()) > 1;
-    cell.set_style(style);
-    if wide {
-        if let Some(cell) = buf.cell_mut((x + 1, y)) {
-            cell.set_style(style);
+            );
+            f.set_cursor_position(Position::new(caret.0, caret.1));
+            app.caret_cell = Some(caret);
         }
     }
 }
@@ -2225,7 +2194,7 @@ fn draw_user_question(f: &mut Frame, app: &mut App, screen: Rect) {
         area,
     );
     if let Some((x, y)) = caret {
-        paint_caret(f, x, y);
+        f.set_cursor_position(Position::new(x, y));
         app.caret_cell = Some((x, y));
     }
 }
@@ -2308,7 +2277,7 @@ mod tests {
     }
 
     /// The style painted on one cell of a rendered frame: `dump_frame` prints
-    /// symbols only, so caret assertions (a reversed cell) read the buffer.
+    /// symbols only, so selection assertions (reversed cells) read the buffer.
     fn cell_style(app: &mut App, width: u16, height: u16, col: u16, row: u16) -> Style {
         use ratatui::backend::TestBackend;
         use ratatui::Terminal;
@@ -2316,6 +2285,20 @@ mod tests {
         let mut terminal = Terminal::new(backend).expect("test terminal");
         terminal.draw(|f| draw(f, app)).expect("draw frame");
         terminal.backend().buffer()[(col, row)].style()
+    }
+
+    /// Render one frame and hand the terminal back: cursor visibility and
+    /// position are part of what the caret tests assert.
+    fn frame_terminal(
+        app: &mut App,
+        width: u16,
+        height: u16,
+    ) -> ratatui::Terminal<ratatui::backend::TestBackend> {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("test terminal");
+        terminal.draw(|f| draw(f, app)).expect("draw frame");
+        terminal
     }
 
     fn test_app() -> App {
@@ -4049,10 +4032,11 @@ mod tests {
         );
     }
 
-    /// While the question dialog owns the keyboard the caret lives in its
-    /// Other field — the composer paints none — and it walks with the typed
-    /// answer. A dialog resting on its options leaves no caret anywhere, and
-    /// a permission card stacked on top takes the caret back with the keys.
+    /// While the question dialog owns the keyboard the hardware cursor lives
+    /// in its Other field — the composer leaves it alone — and it walks with
+    /// the typed answer. A dialog resting on its options leaves no cursor
+    /// anywhere, and a permission card stacked on top takes it back with the
+    /// keys.
     #[test]
     fn the_question_dialog_owns_the_caret_in_its_other_field() {
         use crate::app::UserQuestionOverlay;
@@ -4110,11 +4094,22 @@ mod tests {
             Some(' '),
             "an empty field: {line}"
         );
-        // …and it is *painted*, as the composer's caret block would be.
+        // …and the terminal draws it: the field paints no block of its own.
         let caret = cell_style(&mut app, 60, 20, col, row);
         assert!(
-            caret.add_modifier.contains(Modifier::REVERSED),
-            "the Other field's caret must show: {caret:?}"
+            !caret.add_modifier.contains(Modifier::REVERSED),
+            "the Other field paints no cursor cell: {caret:?}"
+        );
+        let terminal = frame_terminal(&mut app, 60, 20);
+        let backend = terminal.backend();
+        assert!(
+            backend.cursor_visible(),
+            "the dialog hands the caret to the terminal"
+        );
+        assert_eq!(
+            backend.cursor_position(),
+            Position::new(col, row),
+            "the hardware cursor sits in the Other field"
         );
         let (well_x, well_y) = (app.composer_area.x, app.composer_area.y);
         let composer_prompt = cell_style(&mut app, 60, 20, well_x, well_y);
@@ -4136,13 +4131,18 @@ mod tests {
             "the caret ends the answer: {line}"
         );
 
-        // No card up: the draft keeps its own caret.
+        // No card up: the composer takes the caret back.
         app.user_question = None;
-        let _ = dump_frame(&mut app, 60, 20);
+        let terminal = frame_terminal(&mut app, 60, 20);
         assert_eq!(
             app.caret_cell,
             Some((app.composer_area.x, app.composer_area.y)),
-            "the composer keeps its caret once the dialog is gone"
+            "the composer gets the caret back once the dialog is gone"
+        );
+        assert_eq!(
+            terminal.backend().cursor_position(),
+            Position::new(app.composer_area.x, app.composer_area.y),
+            "and the terminal draws it there"
         );
     }
 
@@ -4191,6 +4191,45 @@ mod tests {
                 .add_modifier
                 .contains(Modifier::REVERSED),
             "the empty well paints no block of its own"
+        );
+    }
+
+    /// A draft keeps the same single caret: the terminal's. The widget renders
+    /// no reversed cursor cell, and the hardware cursor sits on the caret cell
+    /// and walks with the text cursor.
+    #[test]
+    fn a_draft_hands_its_caret_to_the_terminal() {
+        let mut app = test_app();
+        app.input.set("hello world".into());
+        let terminal = frame_terminal(&mut app, 80, 20);
+        let (col, row) = app.caret_cell.expect("the draft places a cursor");
+        let backend = terminal.backend();
+        assert!(
+            backend.cursor_visible(),
+            "the draft leaves one cursor on screen: the terminal's"
+        );
+        assert_eq!(
+            backend.cursor_position(),
+            Position::new(col, row),
+            "the terminal cursor sits on the draft's caret cell"
+        );
+        assert!(
+            !cell_style(&mut app, 80, 20, col, row)
+                .add_modifier
+                .contains(Modifier::REVERSED),
+            "the widget paints no cursor cell of its own"
+        );
+
+        // The hardware cursor follows the edit, cell for cell.
+        app.input.move_left();
+        app.input.move_left();
+        let terminal = frame_terminal(&mut app, 80, 20);
+        let (col2, row2) = app.caret_cell.expect("the moved caret");
+        assert_eq!((col2, row2), (col - 2, row), "the caret steps left");
+        assert_eq!(
+            terminal.backend().cursor_position(),
+            Position::new(col2, row2),
+            "the terminal cursor moves with the draft"
         );
     }
 

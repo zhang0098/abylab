@@ -643,12 +643,12 @@ pub struct App {
     /// First text row shown inside the well (the viewport scroll from
     /// `ui::draw_input`), mirrored from the editor's own scroll offset.
     pub(crate) input_top: usize,
-    /// Absolute screen cell of the soft caret from the latest frame (the
-    /// reversed block `ui::draw` paints in the composer well or the
-    /// elicitation field). `main` repositions the *hidden* hardware cursor
-    /// onto this cell after every draw, so IME candidate popups anchor at
-    /// the caret instead of wherever the frame diff left the cursor;
-    /// `None` when no caret was painted this frame.
+    /// Absolute screen cell of the hardware cursor from the latest frame
+    /// (the composer well or the elicitation field). `ui::draw` places the
+    /// terminal's cursor here via `Frame::set_cursor_position`, and `main`
+    /// parks it here again after the kitty image writers move it, so IME
+    /// candidate popups anchor at the caret. `None` on frames with no
+    /// focused text field, when ratatui hides the cursor.
     pub caret_cell: Option<(u16, u16)>,
     pub state: RunState,
     pub state_note: String,

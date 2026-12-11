@@ -395,8 +395,8 @@ pub const KEY_ROWS: &[KeyRow] = &[
         chords_mac: &["ctrl+c"],
         chords_other: &["ctrl+c"],
         ctx: CtxNote::Always,
-        desc_en: "clear draft · 2× quits with no draft",
-        desc_zh: "清草稿；无草稿时连按 2 次退出",
+        desc_en: "clear the whole draft (↑ recalls it) · 2× quits with no draft · never interrupts",
+        desc_zh: "清空整个草稿（↑ 可召回）· 无草稿时连按 2 次退出 · 不中断本轮",
         probes: &[p(KeyCode::Char('c'), CTRL, false)],
     },
     KeyRow {

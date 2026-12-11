@@ -31,7 +31,7 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
-use crossterm::cursor::{Hide, MoveTo, Show};
+use crossterm::cursor::{MoveTo, Show};
 use crossterm::event::{
     DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste,
     EnableFocusChange, EnableMouseCapture, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags,
@@ -809,16 +809,13 @@ fn main() -> Result<()> {
             if app.needs_redraw {
                 // One atomic frame. Synchronized updates (DECSET 2026) make
                 // supporting terminals apply the whole frame without tearing.
-                // The caret itself is painted as buffer cells (ui::paint_caret)
-                // and the hardware cursor stays hidden for the whole session
-                // (enter_tui), so no frame-time Hide/Show is needed — the old
-                // per-frame Hide kept the cursor off for the entire diff
-                // write, which read as flicker in the input well whenever a
-                // scroll redraw rewrote the transcript pane. The hidden
-                // hardware cursor is still *repositioned* onto the caret cell
-                // after every draw: terminals anchor IME candidate popups at
-                // the cursor, and the frame diff would otherwise leave it
-                // wherever the last cell write happened.
+                // The caret is the terminal's own hardware cursor throughout:
+                // `ui::draw` places it on the focused field's caret cell (and
+                // ratatui hides it on any frame without one), so no buffer
+                // cell is ever reversed to fake it. After the diff the cursor
+                // is parked on that cell again: terminals anchor IME
+                // candidate popups at the cursor, and the kitty image writers
+                // below move it away from wherever ratatui left it.
                 std::io::stdout().sync_update(|out| -> Result<()> {
                     terminal.draw(|f| ui::draw(f, &mut app))?;
                     app.needs_redraw = false;
@@ -836,10 +833,10 @@ fn main() -> Result<()> {
                         })
                         .collect();
                     let _ = thumbnails.sync(out, &shots);
-                    // Park the (hidden) hardware cursor on the caret cell so
-                    // IME composition/candidate popups anchor at the caret.
-                    // Last on purpose: the kitty writers above move the
-                    // cursor around while placing images.
+                    // Park the hardware cursor on the caret cell so IME
+                    // composition/candidate popups anchor at the caret. Last
+                    // on purpose: the kitty writers above move the cursor
+                    // around while placing images.
                     if let Some((col, row)) = app.caret_cell {
                         let _ = execute!(out, MoveTo(col, row));
                     }
@@ -884,12 +881,14 @@ fn main() -> Result<()> {
 fn enter_tui() -> Result<()> {
     enable_raw_mode()?;
     let mut stdout = std::io::stdout();
-    // Hide once up front: the caret is drawn as buffer cells, and the first
-    // frame's diff must not paint with a visible hardware cursor.
+    // The caret is the terminal's own cursor for the whole session. Show it
+    // up front (a previous run may have left it hidden); every frame then
+    // either places it on the focused field's caret cell or hides it, so a
+    // stray visible cursor can never survive a frame.
     execute!(
         stdout,
         EnterAlternateScreen,
-        Hide,
+        Show,
         EnableMouseCapture,
         EnableBracketedPaste,
         EnableFocusChange
