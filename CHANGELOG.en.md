@@ -13,6 +13,8 @@ uninstall) live in
 
 - The composer's cap row now carries `· abylab` instead of `abylab.ai`, so the
   mark no longer spells out the domain.
+- Its dot sits in the card's first column, lined up with the meta row's
+  `· permission` bullet below it.
 
 ## [0.1.27] - 2026-12-10
 

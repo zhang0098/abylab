@@ -1053,7 +1053,10 @@ fn cap_line(app: &App) -> CapLine {
 
     CapLine {
         line: Line::from(vec![
-            Span::raw(" "),
+            // No lead pad: the mark's dot sits in the card's first cell, the
+            // column the meta row's `· Full access` bullet and the well's `❯`
+            // already own. A one-cell indent read as a wobble against them.
+            //
             // The pale chrome tone the model id wears on the other end of the
             // box (`status_right`). The brand is a mark, not a state, so it
             // never takes the brand accent.
@@ -4219,6 +4222,31 @@ mod tests {
         assert!(
             !cap.contains("· abylab"),
             "a tip takes the whole left title: {cap}"
+        );
+    }
+
+    /// The brand bullet and the meta row's permission bullet share the card's
+    /// first cell, so the two dots stack down one margin instead of wobbling a
+    /// column apart.
+    #[test]
+    fn the_brand_dot_lines_up_with_the_meta_row_bullet() {
+        let mut app = test_app();
+        let frame = dump_frame(&mut app, 80, 20);
+        let mut bullets = frame.lines().filter(|line| line.starts_with('·'));
+        let brand = bullets.next().expect("the brand bullet leads the card");
+        let meta = bullets.next().expect("the meta row opens with its bullet");
+        assert!(
+            brand.starts_with("· abylab"),
+            "brand in the first cell: {brand}"
+        );
+        assert!(
+            bullets.next().is_none(),
+            "only the two bullets sit in column 0: {frame}"
+        );
+        assert_eq!(
+            frame.lines().rfind(|line| !line.is_empty()),
+            Some(meta),
+            "the meta bullet is the card's bottom row: {meta}"
         );
     }
 
