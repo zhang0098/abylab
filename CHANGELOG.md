@@ -10,6 +10,8 @@
 
 ## [Unreleased]
 
+## [0.1.29] - 2026-12-11
+
 - 光标全程交给终端：输入框有草稿时也改由终端画硬件光标，程序不再绘制反色光标块；
   反问弹窗的「其他」输入框同样如此。没有输入焦点的帧（例如弹窗正在选择选项）会隐藏光标。
 - `/keys` 里 `ctrl+c` 那一行写清了它到底做什么：清空整个草稿（`↑` 可召回），
@@ -578,7 +580,8 @@
 卡片、markdown、主题包、`@` 文件提及、图片缩略图），一条命令的安装脚本和
 release 流水线。
 
-[Unreleased]: https://github.com/zhang0098/abylab/compare/v0.1.28...HEAD
+[Unreleased]: https://github.com/zhang0098/abylab/compare/v0.1.29...HEAD
+[0.1.29]: https://github.com/zhang0098/abylab/compare/v0.1.28...v0.1.29
 [0.1.28]: https://github.com/zhang0098/abylab/compare/v0.1.27...v0.1.28
 [0.1.27]: https://github.com/zhang0098/abylab/compare/v0.1.26...v0.1.27
 [0.1.26]: https://github.com/zhang0098/abylab/compare/v0.1.25...v0.1.26

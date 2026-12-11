@@ -11,6 +11,8 @@ uninstall) live in
 
 ## [Unreleased]
 
+## [0.1.29] - 2026-12-11
+
 - The caret is the terminal's hardware cursor throughout: a draft in the well
   uses it too (the program no longer paints a reversed cell), and so does the
   question dialog's Other field. Frames with no focused text field hide it.
@@ -769,7 +771,8 @@ First release: the abycore agent SDK, the abylab-backend driver and the
 abylab-tui canvas (composer card, markdown, palettes, `@` file mentions, image
 thumbnails), plus the one-line installer and the release pipeline.
 
-[Unreleased]: https://github.com/zhang0098/abylab/compare/v0.1.28...HEAD
+[Unreleased]: https://github.com/zhang0098/abylab/compare/v0.1.29...HEAD
+[0.1.29]: https://github.com/zhang0098/abylab/compare/v0.1.28...v0.1.29
 [0.1.28]: https://github.com/zhang0098/abylab/compare/v0.1.27...v0.1.28
 [0.1.27]: https://github.com/zhang0098/abylab/compare/v0.1.26...v0.1.27
 [0.1.26]: https://github.com/zhang0098/abylab/compare/v0.1.25...v0.1.26
