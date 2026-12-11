@@ -15,6 +15,11 @@ uninstall) live in
   mark no longer spells out the domain.
 - Its dot sits in the card's first column, lined up with the meta row's
   `· permission` bullet below it.
+- The band printed on exit is four flush-left lines with no blank rows and no
+  colon labels: `abylab · session closed · <session id>`, then
+  `resume it later`, `abylab --session-id <id>` and
+  `or pick it with /resume in the app`. The resume command still sits alone on
+  its line.
 - The well no longer draws the `❯` prompt glyph: the draft starts in the
   card's first column. The working/idle state now rides the dot of that
   `· abylab` mark — brand blue when idle, amber during a turn — where the
