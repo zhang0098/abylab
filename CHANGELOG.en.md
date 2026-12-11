@@ -11,6 +11,10 @@ uninstall) live in
 
 ## [Unreleased]
 
+- The caret is the terminal's hardware cursor throughout: a draft in the well
+  uses it too (the program no longer paints a reversed cell), and so does the
+  question dialog's Other field. Frames with no focused text field hide it.
+
 ## [0.1.28] - 2026-12-11
 
 - The composer's cap row now carries `· abylab` instead of `abylab.ai`, so the
