@@ -481,19 +481,25 @@ fn flush_table(
     }
 }
 
+/// A frame span is told apart from cell text by the border color alone:
+/// a blockquote patches its own modifiers (italic) onto every span of the
+/// line, borders included, so the full style is not a reliable marker.
+fn is_border(style: Style, theme: &Theme) -> bool {
+    style.fg == Some(theme.border)
+}
+
 /// Leading display columns before the first non-space character of a line,
 /// when that character opens a table frame line (`┌`/`│`/`├`/`└`). The
 /// spaces are tui-markdown's list-continuation indent; blockquote/list
 /// markers were already split off by `split_prefix`.
 fn table_lead(body: &[Seg], theme: &Theme) -> Option<(usize, char)> {
-    let border_style = Style::default().fg(theme.border);
     let mut lead = 0usize;
     for seg in body {
         for c in seg.text.chars() {
             if c == ' ' {
                 lead += 1;
             } else {
-                if seg.style != border_style {
+                if !is_border(seg.style, theme) {
                     return None;
                 }
                 return match c {
@@ -634,7 +640,6 @@ fn prefix_line(mut line: Line<'static>, prefix: &[Span<'static>]) -> Line<'stati
 /// first `├` closes the header. Returns `None` when the block is not a
 /// well-formed frame (no `┌` opener), falling back to the verbatim paint.
 fn parse_table(lines: &[TableLine], theme: &Theme) -> Option<(Vec<TableRow>, Vec<TableRow>)> {
-    let border_style = Style::default().fg(theme.border);
     let mut header: Vec<TableRow> = Vec::new();
     let mut body: Vec<TableRow> = Vec::new();
     let mut in_body = false;
@@ -643,7 +648,7 @@ fn parse_table(lines: &[TableLine], theme: &Theme) -> Option<(Vec<TableRow>, Vec
         let first = line
             .segs
             .first()
-            .filter(|s| s.style == border_style)
+            .filter(|s| is_border(s.style, theme))
             .and_then(|s| s.text.chars().next());
         match first {
             Some('┌') => opened = true,
@@ -651,7 +656,7 @@ fn parse_table(lines: &[TableLine], theme: &Theme) -> Option<(Vec<TableRow>, Vec
             Some('│') => {
                 let row = TableRow {
                     prefix: line.prefix.clone(),
-                    cells: parse_row(&line.segs, border_style),
+                    cells: parse_row(&line.segs, theme),
                 };
                 if in_body {
                     body.push(row);
@@ -668,12 +673,12 @@ fn parse_table(lines: &[TableLine], theme: &Theme) -> Option<(Vec<TableRow>, Vec
 /// Split one rendered row into cells: spans of bare `│` styled with the table
 /// border color delimit cells; the all-space padding spans at each cell edge
 /// are stripped but measured — together they reveal the column's source alignment.
-fn parse_row(segs: &[Seg], border_style: Style) -> Vec<TableCell> {
+fn parse_row(segs: &[Seg], theme: &Theme) -> Vec<TableCell> {
     let mut cells: Vec<TableCell> = Vec::new();
     let mut cur: Vec<Seg> = Vec::new();
     let mut in_cell = false;
     for seg in segs {
-        if seg.style == border_style && !seg.text.is_empty() && seg.text.chars().all(|c| c == '│')
+        if is_border(seg.style, theme) && !seg.text.is_empty() && seg.text.chars().all(|c| c == '│')
         {
             if in_cell {
                 cells.push(finish_cell(&mut cur));
@@ -867,11 +872,10 @@ fn paint_fit(buf: &TableBuffer, theme: &Theme, width: usize) -> Vec<Line<'static
 /// so separators always line up with the cells.
 fn table_row_separator(row: &Line, theme: &Theme) -> Line<'static> {
     // Display columns where the row's `│` borders sit.
-    let border_style = Style::default().fg(theme.border);
     let mut bars: Vec<usize> = Vec::new();
     let mut w = 0usize;
     for s in &row.spans {
-        let is_border = s.style == border_style;
+        let is_border = is_border(s.style, theme);
         for c in s.content.graphemes(true) {
             if is_border && c == "│" {
                 bars.push(w);

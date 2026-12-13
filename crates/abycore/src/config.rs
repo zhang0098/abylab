@@ -280,6 +280,10 @@ pub struct RunOptions {
     pub max_tool_output_bytes: usize,
     /// Serialized input budget in bytes, not an estimate of model tokens.
     pub max_input_bytes: usize,
+    /// Budget for a request whose view carries at least one image, checked per
+    /// step so an image steered mid-turn raises the ceiling only from then on.
+    /// `None` applies `max_input_bytes` to every request.
+    pub max_image_input_bytes: Option<usize>,
 }
 
 impl Default for RunOptions {
@@ -292,6 +296,7 @@ impl Default for RunOptions {
             tool_timeout: Duration::from_secs(60),
             max_tool_output_bytes: 64 * 1024,
             max_input_bytes: 4 * 1024 * 1024,
+            max_image_input_bytes: None,
         }
     }
 }
@@ -304,6 +309,7 @@ impl RunOptions {
             || self.max_tool_calls == 0
             || self.max_tool_output_bytes < 64
             || self.max_input_bytes == 0
+            || self.max_image_input_bytes == Some(0)
         {
             return Err(Error::new(
                 ErrorKind::Configuration,

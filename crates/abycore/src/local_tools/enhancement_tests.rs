@@ -678,3 +678,37 @@ async fn cancelled_read_and_prestart_write_return_failed_not_uncertain() {
         "pre-start cancelled write must return Failed, got {write_err:?}"
     );
 }
+
+#[test]
+fn render_converges_when_dropping_both_notices_would_unclip_stdout() {
+    // Each notice is ~140 bytes: one fits the 250-byte budget, two do not.
+    // Dropping both made stdout fit again, so the clip flags used to flip
+    // between (false, true) and (true, true) forever.
+    let path = std::path::PathBuf::from(format!("/{}", "p".repeat(105)));
+    let stream = |text: String| jobs::BashStreamOutput {
+        total_bytes: text.len() as u64,
+        text,
+        truncated: false,
+        spill_path: Some(path.clone()),
+    };
+    let result = BashResult {
+        stdout: stream("o".repeat(80)),
+        stderr: stream("e".repeat(300)),
+        exit_code: Some(0),
+        signal: None,
+        timed_out: false,
+        aborted: false,
+        timeout_ms: None,
+        output_complete: true,
+        permission_mode: PermissionMode::default(),
+        sandbox_denied: false,
+    };
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(output::render(&result, 250));
+    });
+    let output = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("render must terminate");
+    assert!(output.content.len() <= 250, "{}", output.content.len());
+}

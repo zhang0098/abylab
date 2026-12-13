@@ -203,6 +203,49 @@ impl AgentHooks for Hooks {
 }
 
 #[tokio::test]
+async fn image_requests_use_the_image_input_budget() {
+    let parts = vec![ContentPart::InputImage {
+        media_type: "image/png".into(),
+        data: "YWJj".into(),
+    }];
+    let server = Server::start(vec![]).await;
+    let mut agent = Agent::new(client(&server), "test", ModelOptions::default()).unwrap();
+    let error = agent
+        .run_parts(
+            parts.clone(),
+            RunOptions {
+                max_input_bytes: 1,
+                ..Default::default()
+            },
+            |_| async { Ok(()) },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind, ErrorKind::ContextLimitExceeded);
+    assert!(server.captured().is_empty());
+
+    // With an image budget the same request passes the local check and
+    // reaches the upload, which then spends the only request allowed.
+    let server = Server::start(vec![file("file-1")]).await;
+    let mut agent = Agent::new(client(&server), "test", ModelOptions::default()).unwrap();
+    let error = agent
+        .run_parts(
+            parts,
+            RunOptions {
+                max_requests: 1,
+                max_input_bytes: 1,
+                max_image_input_bytes: Some(48 * 1024 * 1024),
+                ..Default::default()
+            },
+            |_| async { Ok(()) },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind, ErrorKind::BudgetExceeded);
+    assert_eq!(server.captured().len(), 1);
+}
+
+#[tokio::test]
 async fn upload_uses_budget_and_persistence_barrier_without_token_usage() {
     let server = Server::start(vec![file("file-1")]).await;
     let hooks = Arc::new(Hooks::default());

@@ -713,6 +713,25 @@ async fn request_tool_input_and_output_budgets() {
         ErrorKind::ContextLimitExceeded
     );
     assert!(server.captured().is_empty());
+    // An image budget never lifts the cap for a text-only request.
+    let mut agent = Agent::new(server.client(), "", ModelOptions::default()).unwrap();
+    assert_eq!(
+        agent
+            .run(
+                "start",
+                RunOptions {
+                    max_input_bytes: 1,
+                    max_image_input_bytes: Some(48 * 1024 * 1024),
+                    ..Default::default()
+                },
+                ignore
+            )
+            .await
+            .unwrap_err()
+            .kind,
+        ErrorKind::ContextLimitExceeded
+    );
+    assert!(server.captured().is_empty());
 }
 
 #[test]

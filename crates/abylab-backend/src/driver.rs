@@ -1555,6 +1555,19 @@ async fn drive_with_shutdown(
         }
     }
 
+    // Shutdown preempts the command stream, but queue edits the TUI already
+    // shows must still reach the durable queue. Everything else is dropped.
+    if shutdown.is_cancelled() {
+        let queue = QueueContext {
+            session: &active_session,
+            inbox: &inbox,
+            sink: &sink,
+        };
+        while let Ok(cmd) = cmd_rx.try_recv() {
+            let _ = queue.apply(cmd).await;
+        }
+    }
+
     if let Some(subagents) = &subagents {
         subagents.shutdown().await;
     }
@@ -5002,6 +5015,13 @@ mod tests {
                 preset: "read-only".into(),
             })
             .unwrap();
+        cmd_tx
+            .send(Cmd::QueueForSession {
+                session_id: "shutdown-preempt".into(),
+                item_id: 7,
+                text: "keep me".into(),
+            })
+            .unwrap();
         let shutdown = CancellationToken::new();
         shutdown.cancel();
         drive_with_shutdown(
@@ -5039,6 +5059,17 @@ mod tests {
         assert!(
             !saw_read_only,
             "preempted shutdown must not execute queued commands"
+        );
+        let kept_queue_row = events.lock().unwrap().iter().any(|event| {
+            matches!(
+                event,
+                Event::Ctl(CtlEvent::Queue { items, .. })
+                    if items.iter().any(|row| row.item_id == 7 && row.text == "keep me")
+            )
+        });
+        assert!(
+            kept_queue_row,
+            "queue edits sent before shutdown must still be persisted"
         );
         std::fs::remove_dir_all(workspace).unwrap();
     }

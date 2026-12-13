@@ -2124,7 +2124,9 @@ fn json_string(bytes: &[u8], start: usize) -> (String, usize) {
             }
             _ => {
                 // Copy one UTF-8 scalar; a truncated streaming tail ends the scan.
-                let rest = &bytes[index..];
+                // Look at most one scalar (4 bytes) ahead: validating the whole
+                // remainder on every non-ASCII char made long CJK input O(n²).
+                let rest = &bytes[index..bytes.len().min(index + 4)];
                 let valid = match std::str::from_utf8(rest) {
                     Ok(text) => text,
                     Err(err) if err.valid_up_to() > 0 => {
@@ -2665,6 +2667,22 @@ mod tests {
             panic!("expected tool")
         };
         assert_eq!(title, "");
+    }
+
+    #[test]
+    fn json_string_decodes_long_cjk_and_stops_at_a_split_tail() {
+        // A streamed delta can end inside a scalar: keep everything before it.
+        let mut bytes = r#"{"command":"中文"#.as_bytes().to_vec();
+        bytes.extend_from_slice(&"中".as_bytes()[..2]);
+        let start = bytes.iter().rposition(|&b| b == b'"').unwrap() + 1;
+        assert_eq!(json_string(&bytes, start).0, "中文");
+        // Long CJK bodies decode in full (and in linear time).
+        let long = "中".repeat(20_000);
+        let json = format!(r#"{{"command":"{long}"}}"#);
+        assert_eq!(
+            partial_json_string(&json, "command").as_deref(),
+            Some(long.as_str())
+        );
     }
 
     #[test]
