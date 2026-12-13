@@ -10,6 +10,8 @@
 
 ## [Unreleased]
 
+## [0.1.30] - 2026-12-13
+
 - `/model` 和 `/effort` 现在聊过之后也能就地切换：会话历史、子 agent 谱系与文件
   读写观测记录全部保留；换模型后不会把上一个模型的 thinking 签名发给新模型（切回去
   又会照常带上），并重置 token 校准；会话保存失败时切换整体回滚并报错。之前这两个
@@ -587,7 +589,8 @@
 卡片、markdown、主题包、`@` 文件提及、图片缩略图），一条命令的安装脚本和
 release 流水线。
 
-[Unreleased]: https://github.com/zhang0098/abylab/compare/v0.1.29...HEAD
+[Unreleased]: https://github.com/zhang0098/abylab/compare/v0.1.30...HEAD
+[0.1.30]: https://github.com/zhang0098/abylab/compare/v0.1.29...v0.1.30
 [0.1.29]: https://github.com/zhang0098/abylab/compare/v0.1.28...v0.1.29
 [0.1.28]: https://github.com/zhang0098/abylab/compare/v0.1.27...v0.1.28
 [0.1.27]: https://github.com/zhang0098/abylab/compare/v0.1.26...v0.1.27

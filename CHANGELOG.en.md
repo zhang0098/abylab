@@ -11,6 +11,8 @@ uninstall) live in
 
 ## [Unreleased]
 
+## [0.1.30] - 2026-12-13
+
 - `/model` and `/effort` now switch mid-session in place: conversation history,
   subagent lineage, and file read observations all survive. A changed model
   never sees the previous model's thinking signatures (switching back replays
@@ -781,7 +783,8 @@ First release: the abycore agent SDK, the abylab-backend driver and the
 abylab-tui canvas (composer card, markdown, palettes, `@` file mentions, image
 thumbnails), plus the one-line installer and the release pipeline.
 
-[Unreleased]: https://github.com/zhang0098/abylab/compare/v0.1.29...HEAD
+[Unreleased]: https://github.com/zhang0098/abylab/compare/v0.1.30...HEAD
+[0.1.30]: https://github.com/zhang0098/abylab/compare/v0.1.29...v0.1.30
 [0.1.29]: https://github.com/zhang0098/abylab/compare/v0.1.28...v0.1.29
 [0.1.28]: https://github.com/zhang0098/abylab/compare/v0.1.27...v0.1.28
 [0.1.27]: https://github.com/zhang0098/abylab/compare/v0.1.26...v0.1.27
