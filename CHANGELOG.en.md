@@ -11,6 +11,12 @@ uninstall) live in
 
 ## [Unreleased]
 
+- Text-only requests get the 4 MiB local cap back. 0.1.31 raised it to 48 MiB for every request so images steered mid-turn would fit, which meant oversize text history no longer triggered overflow compaction and failed at the provider instead. The ceiling is now chosen per step by whether the request actually carries an image (new `RunOptions::max_image_input_bytes` in abycore).
+- Fixed Bash output rendering looping forever (and pinning a worker thread) under a very small output budget.
+- Quitting no longer drops a message you just queued, edited or removed: shutdown still preempts other commands, but queue edits are persisted first.
+- Wide tables inside blockquotes (`>`) are laid out as tables again, fitted to the chat width, instead of falling apart into wrapped text lines.
+- Streaming Bash titles no longer slow down on long CJK text (each non-ASCII character used to re-validate the whole remainder).
+
 ## [0.1.31] - 2026-12-13
 
 - **Core & persistence fixes (`abycore`)**: fixed stall timeout sleeping from `Instant::now()` instead of last progress (which could wait up to 2× `RunOptions::timeout`), relative `bash_log_dir` failing silently on Unix, read-only filesystem tools returning `Uncertain` on cancel/timeout, and `SessionWriter::rewrite()` adopting existing logs too late. Also enforced `ModelRequest` checkpoint barriers on compaction, refreshed forked subagent history after view policy changes, ignored indented nested YAML keys in skill frontmatter, closed a foreground subagent archival race, and bounded archived subagent retention.

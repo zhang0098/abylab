@@ -806,3 +806,27 @@ fn emoji_variation_selectors_are_stripped_in_prose_code_and_blockquote() {
         );
     }
 }
+
+/// A blockquote patches italic onto every span, borders included. A table too
+/// wide for the chat must still be laid out as a box (cells wrapped inside
+/// their columns) instead of falling back to line-by-line prose wrapping.
+#[test]
+fn wide_quoted_table_still_fits_as_a_box() {
+    let md = "> | Name | Description |\n> |---|---|\n> | alpha | a fairly long description that cannot fit |\n> | beta | another long description here |";
+    let width = 30;
+    let lines = render_dark(md, width);
+    let texts: Vec<String> = lines
+        .iter()
+        .map(|l| plain(std::slice::from_ref(l)))
+        .collect();
+    for (line, text) in lines.iter().zip(&texts) {
+        assert!(line_width(line) <= width, "fits: {text}");
+        assert!(
+            ["> ┌", "> │", "> ├", "> └"]
+                .iter()
+                .any(|p| text.starts_with(p)),
+            "box line: {texts:?}"
+        );
+    }
+    assert!(texts.iter().any(|t| t.starts_with("> ├")), "{texts:?}");
+}

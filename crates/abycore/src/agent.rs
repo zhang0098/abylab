@@ -183,9 +183,7 @@ impl Agent {
 
     /// Whether the durable conversation contains image input.
     pub fn has_image_input(&self) -> bool {
-        self.state.items.iter().any(|item| matches!(item,
-            Item::Message { content, .. } if content.iter().any(|part| matches!(part, ContentPart::InputImage { .. }))
-        ))
+        view_has_image(&self.state.items)
     }
 
     /// Current turn's task list and progress, including a completed checklist until the next run.
@@ -1201,10 +1199,15 @@ impl Agent {
                 .subagent_manager
                 .is_some()
                 .then(|| Arc::new(self.subagent_parent()));
-            let request = self.build_request(self.request_view());
+            let view = self.request_view();
+            let budget = match options.max_image_input_bytes {
+                Some(image_budget) if view_has_image(&view) => image_budget,
+                _ => options.max_input_bytes,
+            };
+            let request = self.build_request(view);
             let bytes = serde_json::to_vec(&request.body(true)?)
                 .map_err(|_| Error::protocol("cannot encode request"))?;
-            if bytes.len() > options.max_input_bytes {
+            if bytes.len() > budget {
                 return Err(Error::new(
                     ErrorKind::ContextLimitExceeded,
                     "serialized request exceeds the host input budget",
@@ -1514,6 +1517,12 @@ where
 
 /// Compare two identified messages for idempotent replay, treating omitted
 /// `source: None` on restored legacy snapshots as equivalent to `Some(User)`.
+fn view_has_image(items: &[Item]) -> bool {
+    items.iter().any(|item| matches!(item,
+        Item::Message { content, .. } if content.iter().any(|part| matches!(part, ContentPart::InputImage { .. }))
+    ))
+}
+
 fn same_idempotent_message(existing: &Item, incoming: &Item) -> bool {
     if existing == incoming {
         return true;

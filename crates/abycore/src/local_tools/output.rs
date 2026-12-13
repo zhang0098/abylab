@@ -272,8 +272,12 @@ pub(super) fn render(result: &BashResult, budget: usize) -> ToolOutput {
             }
         };
         err_budget = available.saturating_sub(out_budget.min(result.stdout.text.len()));
-        let next_out = !result.stdout.text.is_empty() && out_budget < result.stdout.text.len();
-        let next_err = !result.stderr.text.is_empty() && err_budget < result.stderr.text.len();
+        let next_out = out_clipped
+            || (!result.stdout.text.is_empty() && out_budget < result.stdout.text.len());
+        let next_err = err_clipped
+            || (!result.stderr.text.is_empty() && err_budget < result.stderr.text.len());
+        // Flags only ever rise, so this converges within three passes even when
+        // dropping both notices would let a stream fit again.
         if (next_out, next_err) == (out_clipped, err_clipped) {
             break;
         }

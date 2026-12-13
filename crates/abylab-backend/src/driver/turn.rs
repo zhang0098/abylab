@@ -39,15 +39,17 @@ pub(super) async fn run_segment(
     let cancellation = CancellationToken::new();
     let live_goal = Arc::new(std::sync::Mutex::new(agent.goal().cloned()));
     let event_goal = Arc::clone(&live_goal);
-    // Always allow the multimodal ceiling so images steered mid-turn do not
-    // hit the 4 MiB text-only cap on the next step boundary.
+    // Text-only requests keep the 4 MiB cap so oversize history still raises
+    // ContextLimitExceeded locally (and triggers overflow compaction). abycore
+    // re-checks every step, so an image steered mid-turn lifts the ceiling to
+    // the multimodal budget from the next request on.
     let options = RunOptions {
         cancellation: cancellation.clone(),
         max_requests: ctx.limits.max_requests,
         max_tool_calls: ctx.limits.max_tool_calls,
         timeout: ctx.limits.run_timeout,
         tool_timeout: ctx.limits.tool_timeout,
-        max_input_bytes: 48 * 1024 * 1024,
+        max_image_input_bytes: Some(48 * 1024 * 1024),
         ..RunOptions::default()
     };
     let (sess, sink_for_events) = (ctx.session.to_string(), Arc::clone(ctx.sink));
