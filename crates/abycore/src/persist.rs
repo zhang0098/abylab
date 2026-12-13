@@ -249,6 +249,7 @@ impl SessionStore {
         snapshot: &SessionSnapshot,
     ) -> Result<()> {
         snapshot.validate()?;
+        writer.ensure_adopted()?;
         let mut discovery = writer.discovery.clone();
         discovery.observe(snapshot);
         writer.commit_snapshot(seq, snapshot, discovery)
@@ -416,13 +417,33 @@ impl SessionStore {
     /// must release its own writer before asking. A session that is already
     /// gone is a no-op, so a retried delete settles.
     pub fn delete(&self, id: &str) -> Result<()> {
-        let dir = self.dir_of(id)?;
+        let primary = self.dir_of(id)?;
+        self.delete_dir(id, &primary)?;
+        // In a shared-root store, a shadowed legacy copy can exist alongside
+        // the hash-partitioned directory: remove it too so it cannot resurrect
+        // on the next lookup or resume.
+        if let Some(legacy_root) = self.legacy_partition() {
+            let legacy = legacy_root.join(Self::escape_segment(id));
+            if legacy != primary
+                && let Ok(file) = fs::File::open(legacy.join("session.jsonl"))
+                && let Ok(header) = read_header(BufReader::new(file))
+                && header.validate(id).is_ok()
+                && header.validate_workspace(&self.workspace).is_ok()
+            {
+                self.delete_dir(id, &legacy)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn delete_dir(&self, id: &str, dir: &Path) -> Result<()> {
+        let lock_path = dir.join("session.lock");
         let lock = match fs::OpenOptions::new()
             .create(true)
             .truncate(false)
             .read(true)
             .write(true)
-            .open(dir.join("session.lock"))
+            .open(&lock_path)
         {
             Ok(lock) => lock,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -435,7 +456,30 @@ impl SessionStore {
                 ))
             },
         )?;
-        fs::remove_dir_all(&dir).map_err(|e| io_error("delete session", e))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let locked_meta = lock
+                .metadata()
+                .map_err(|e| io_error("inspect session lock", e))?;
+            match fs::symlink_metadata(&lock_path) {
+                Ok(path_meta)
+                    if path_meta.dev() == locked_meta.dev()
+                        && path_meta.ino() == locked_meta.ino() => {}
+                Ok(_) => {
+                    return Err(invalid(format!(
+                        "session {id} was replaced by another writer (lock held)"
+                    )));
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                Err(error) => return Err(io_error("verify session lock", error)),
+            }
+        }
+        match fs::remove_dir_all(dir) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(io_error("delete session", error)),
+        }
         drop(lock);
         // The directory entry itself must be durable, or a crash could
         // resurrect a path whose files are already gone.
@@ -462,6 +506,7 @@ impl SessionStore {
     }
 
     pub fn set_title(&self, writer: &mut SessionWriter, title: &str) -> Result<()> {
+        writer.ensure_adopted()?;
         let mut discovery = writer.discovery.clone();
         discovery.title = Some(title.into());
         writer.commit_title(&discovery)
@@ -577,7 +622,14 @@ impl SessionWriter {
         if line.contains('\n') {
             return Err(invalid("session log lines must not contain newlines"));
         }
-        match log::Event::parse(line.as_bytes())? {
+        let event = log::Event::parse(line.as_bytes())?;
+        if matches!(event, log::Event::Delta { .. }) {
+            return Err(invalid(
+                "session log delta records are writer-internal; append a full snapshot instead",
+            ));
+        }
+        self.ensure_adopted()?;
+        match event {
             log::Event::Title { title, .. } => {
                 let mut discovery = self.discovery.clone();
                 discovery.title = Some(title);
@@ -588,10 +640,20 @@ impl SessionWriter {
                 discovery.observe(&snapshot);
                 self.commit_snapshot(_seq, &snapshot, discovery)
             }
-            log::Event::Delta { .. } => Err(invalid(
-                "session log delta records are writer-internal; append a full snapshot instead",
-            )),
+            log::Event::Delta { .. } => unreachable!(),
         }
+    }
+
+    fn ensure_adopted(&mut self) -> Result<()> {
+        if self.poisoned {
+            return Err(invalid(
+                "session writer requires reopening after a validation failure",
+            ));
+        }
+        if self.log.is_none() {
+            self.adopt_existing_log()?;
+        }
+        Ok(())
     }
 
     /// Decide between an appended delta record and a full anchor rewrite.
@@ -601,11 +663,7 @@ impl SessionWriter {
         snapshot: &SessionSnapshot,
         discovery: Discovery,
     ) -> Result<()> {
-        if self.poisoned {
-            return Err(invalid(
-                "session writer requires reopening after a validation failure",
-            ));
-        }
+        self.ensure_adopted()?;
         let must_anchor = match &self.state {
             None => true,
             Some(state) => {
@@ -700,11 +758,7 @@ impl SessionWriter {
     /// make a second title (before any checkpoint) rewrite header + title
     /// alone and delete the log's only snapshot.
     fn commit_title(&mut self, discovery: &Discovery) -> Result<()> {
-        if self.poisoned {
-            return Err(invalid(
-                "session writer requires reopening after a validation failure",
-            ));
-        }
+        self.ensure_adopted()?;
         let anchor = self.state.as_ref().map(|state| {
             (
                 serde_json::json!({"type":"snapshot", "seq":state.run_sequence, "time":now_ms(), "snapshot":state})
@@ -776,6 +830,10 @@ impl SessionWriter {
             self.deltas_since_anchor = 0;
             self.anchor_bytes = anchor_line.len() + 1;
             self.state = state;
+        } else {
+            self.deltas_since_anchor = 0;
+            self.anchor_bytes = 0;
+            self.state = None;
         }
         self.discovery = discovery;
         self.len = body.len() as u64;

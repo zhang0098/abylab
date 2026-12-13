@@ -156,6 +156,12 @@ fn request_body(
                 )
             }
         };
+        if blocks.is_empty() {
+            return Err(Error::new(
+                ErrorKind::InvalidRequest,
+                "user message must not be empty",
+            ));
+        }
         if let Some(previous) = messages.last_mut().filter(|m| m["role"] == role) {
             previous["content"]
                 .as_array_mut()
@@ -364,10 +370,40 @@ pub(super) fn decode(wire: Value, requested_model: &str) -> Result<Response> {
     Ok(response)
 }
 
+pub(super) fn sanitize_usage_map(
+    usage: &serde_json::Map<String, Value>,
+) -> Result<serde_json::Map<String, Value>> {
+    let mut accepted = serde_json::Map::new();
+    for (key, entry) in usage {
+        let known = matches!(
+            key.as_str(),
+            "input_tokens"
+                | "output_tokens"
+                | "cache_read_input_tokens"
+                | "cache_creation_input_tokens"
+        );
+        if known {
+            // A present-but-null counter reads as absent; only a non-null,
+            // non-integer value violates the protocol.
+            if entry.is_null() {
+                continue;
+            }
+            if entry.as_u64().is_none() {
+                return Err(Error::protocol("invalid Messages token counter"));
+            }
+        }
+        accepted.insert(key.clone(), entry.clone());
+    }
+    Ok(accepted)
+}
+
 pub(super) fn usage(value: &Value) -> Result<Option<Usage>> {
     match value.get("usage") {
         None | Some(Value::Null) => Ok(None),
-        Some(value) if value.is_object() => Ok(Some(Usage::from_wire(value))),
+        Some(Value::Object(map)) => {
+            let cleaned = Value::Object(sanitize_usage_map(map)?);
+            Ok(Some(Usage::from_wire(&cleaned)))
+        }
         _ => Err(Error::protocol("Messages usage must be an object")),
     }
 }

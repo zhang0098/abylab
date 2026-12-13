@@ -119,6 +119,16 @@ fn inner_at_inside_quotes_is_path_text() {
 }
 
 #[test]
+fn inner_at_inside_unquoted_path_is_not_split() {
+    let line = "@packages/@scope/pkg";
+    let t = active_at_token(line, line.len()).expect("token");
+    assert_eq!(t.start, 0);
+    assert_eq!(t.end, line.len());
+    assert_eq!(t.query, "packages/@scope/pkg");
+    assert!(!t.quoted);
+}
+
+#[test]
 fn last_token_wins_when_caret_is_in_it() {
     let t = active_at_token("@a @b", 4).expect("token");
     assert_eq!(t.query, "b");

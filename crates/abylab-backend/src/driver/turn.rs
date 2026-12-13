@@ -39,21 +39,15 @@ pub(super) async fn run_segment(
     let cancellation = CancellationToken::new();
     let live_goal = Arc::new(std::sync::Mutex::new(agent.goal().cloned()));
     let event_goal = Arc::clone(&live_goal);
-    let has_image = agent.has_image_input()
-        || matches!(&input,
-            Some(PromptInput::Identified(input)) if input.parts.iter().any(|part| matches!(part, abycore::ContentPart::InputImage { .. }))
-        );
+    // Always allow the multimodal ceiling so images steered mid-turn do not
+    // hit the 4 MiB text-only cap on the next step boundary.
     let options = RunOptions {
         cancellation: cancellation.clone(),
         max_requests: ctx.limits.max_requests,
         max_tool_calls: ctx.limits.max_tool_calls,
         timeout: ctx.limits.run_timeout,
         tool_timeout: ctx.limits.tool_timeout,
-        max_input_bytes: if has_image {
-            48 * 1024 * 1024
-        } else {
-            RunOptions::default().max_input_bytes
-        },
+        max_input_bytes: 48 * 1024 * 1024,
         ..RunOptions::default()
     };
     let (sess, sink_for_events) = (ctx.session.to_string(), Arc::clone(ctx.sink));
@@ -183,27 +177,28 @@ pub(super) async fn deliver_steer(
         }));
         return;
     }
-    let result = if request.session_id != session {
-        Err("the active session changed".to_string())
-    } else {
-        match inbox
-            .prepare(session, Some(id), request.text, request.parts, true)
-            .await
-        {
-            Ok(Some(mut input)) => {
-                expand_input(&mut input, skills);
-                steer.send_input(input).map_err(|error| error.to_string())
+    let (result, should_defer) = match inbox
+        .prepare(session, Some(id), request.text, request.parts, true)
+        .await
+    {
+        Ok(Some(mut input)) => {
+            expand_input(&mut input, skills);
+            match steer.send_input(input) {
+                Ok(()) => (Ok(()), false),
+                Err(error) => (Err(error.to_string()), true),
             }
-            Ok(None) => Ok(()),
-            Err(error) => Err(error),
         }
+        Ok(None) => (Ok(()), false),
+        Err(error) => (Err(error), false),
     };
     let deferred = result.is_err();
     if let Err(error) = result {
         (sink)(Event::Ctl(CtlEvent::TuiOpFailed(format!(
             "send now failed: {error}"
         ))));
-        let _ = inbox.defer(id).await;
+        if should_defer {
+            let _ = inbox.defer(id).await;
+        }
     }
     (sink)(Event::Ctl(CtlEvent::SteerSettled {
         message_id: id,

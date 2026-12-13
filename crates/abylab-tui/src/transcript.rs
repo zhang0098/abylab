@@ -997,10 +997,16 @@ impl Transcript {
     /// on either side of it is still one block. Mirrors the `continue`s in
     /// [`Transcript::layout`]; keep the two in step.
     fn paints_nothing(&self, index: usize) -> bool {
-        match self.cells.get(index).map(|cell| &cell.kind) {
-            Some(CellKind::Assistant { text, .. }) => text.trim().is_empty(),
-            Some(CellKind::Plan { summary }) => summary.is_empty(),
-            Some(CellKind::MarkdownNotice { text }) => text.trim().is_empty(),
+        let Some(cell) = self.cells.get(index) else {
+            return false;
+        };
+        match &cell.kind {
+            CellKind::Assistant { text, .. } => text.trim().is_empty(),
+            CellKind::Reasoning { done, .. } => {
+                *done && !(cell.expanded || self.tool_output.expand_all())
+            }
+            CellKind::Plan { summary } => summary.is_empty(),
+            CellKind::MarkdownNotice { text } => text.trim().is_empty(),
             _ => false,
         }
     }
@@ -2078,8 +2084,15 @@ fn json_string(bytes: &[u8], start: usize) -> (String, usize) {
                     continue;
                 }
                 if escape != b'u' {
-                    out.push(escape as char);
-                    index += 2;
+                    if escape.is_ascii() {
+                        out.push(escape as char);
+                        index += 2;
+                        continue;
+                    }
+                    // Non-ASCII byte after `\`: step past `\` and decode the
+                    // full UTF-8 scalar on the next iteration instead of
+                    // splitting its leading byte.
+                    index += 1;
                     continue;
                 }
                 let Some(code) = hex4(bytes, index + 2) else {
@@ -2110,12 +2123,16 @@ fn json_string(bytes: &[u8], start: usize) -> (String, usize) {
                 index += 1;
             }
             _ => {
-                // Copy one UTF-8 scalar; a truncated tail ends the scan.
-                let tail = &bytes[index..bytes.len().min(index + 4)];
-                let Ok(text) = std::str::from_utf8(tail) else {
-                    break;
+                // Copy one UTF-8 scalar; a truncated streaming tail ends the scan.
+                let rest = &bytes[index..];
+                let valid = match std::str::from_utf8(rest) {
+                    Ok(text) => text,
+                    Err(err) if err.valid_up_to() > 0 => {
+                        std::str::from_utf8(&rest[..err.valid_up_to()]).unwrap_or("")
+                    }
+                    Err(_) => break,
                 };
-                let Some(ch) = text.chars().next() else {
+                let Some(ch) = valid.chars().next() else {
                     break;
                 };
                 out.push(ch);
@@ -2678,6 +2695,17 @@ mod tests {
         assert_eq!(
             partial_json_string(r#"{"command":"\u4e2d\u6587"}"#, "command").as_deref(),
             Some("中文")
+        );
+        // Adjacent multi-byte UTF-8 characters (e.g., CJK) must not truncate
+        // on a fixed 4-byte slice, nor abort scanning subsequent keys.
+        assert_eq!(
+            partial_json_string(r#"{"command":"echo 中文测试"}"#, "command").as_deref(),
+            Some("echo 中文测试")
+        );
+        assert_eq!(
+            partial_json_string(r#"{"description":"中文","command":"ls -la"}"#, "command")
+                .as_deref(),
+            Some("ls -la")
         );
     }
 

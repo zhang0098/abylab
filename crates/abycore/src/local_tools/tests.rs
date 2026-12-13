@@ -315,6 +315,7 @@ async fn content_fallback_does_not_relax_the_commit_version_check() {
         deadline: ctx.deadline,
         output_limit: 4096,
         session: ctx.local_session,
+        mutation: true,
     };
     std::fs::write(dir.path().join("saved"), "old").unwrap();
     std::fs::rename(dir.path().join("saved"), dir.path().join("a")).unwrap();
@@ -827,6 +828,7 @@ async fn atomic_create_rechecks_absence_without_clobbering_or_leaking_staging() 
         deadline: ctx.deadline,
         output_limit: 4096,
         session: ctx.local_session,
+        mutation: true,
     };
     assert!(
         workspace::replace(

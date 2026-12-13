@@ -87,11 +87,19 @@ pub fn classify(key: &KeyEvent, ctx: KeyCtx) -> Option<Action> {
     let m = key.modifiers;
     let ctrl = m.contains(KeyModifiers::CONTROL);
     let alt = m.contains(KeyModifiers::ALT);
-    let shift = m.contains(KeyModifiers::SHIFT);
     // ⌘: SUPER via kitty protocol / CG rescue; META from legacy encodings.
     let sup = m.intersects(KeyModifiers::SUPER | KeyModifiers::META);
+    // CSI-u / Kitty terminals often report `Ctrl+Shift+C` as uppercase `'C'`
+    // (sometimes even clearing `SHIFT` under alternate-key reporting). Normalize
+    // modified ASCII uppercase letters to lowercase + `shift = true`.
+    let (code, shift) = match key.code {
+        KeyCode::Char(c) if (ctrl || alt || sup) && c.is_ascii_uppercase() => {
+            (KeyCode::Char(c.to_ascii_lowercase()), true)
+        }
+        other => (other, m.contains(KeyModifiers::SHIFT)),
+    };
 
-    let action = match key.code {
+    let action = match code {
         // ctrl+enter / ⌘⏎ is the accelerated submit: while a turn runs it
         // takes the mode the persisted busy-Enter preference left free —
         // steer while the preference is queue, queue once it is steer — and

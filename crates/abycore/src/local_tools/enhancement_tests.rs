@@ -623,3 +623,58 @@ async fn background_spawn_failure_settles_waiters_and_allows_forgetting() {
     tools.forget_job(&id).unwrap();
     tools.shutdown().await;
 }
+
+#[tokio::test]
+async fn relative_bash_log_dir_resolves_inside_workspace_root() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = LocalToolConfig::new(dir.path());
+    config.bash_log_dir = Some(PathBuf::from(".spill-logs"));
+    let tools = LocalTools::with_config(config).unwrap();
+    let output = result(
+        bash(
+            &tools,
+            "for ((i=0;i<200;i++)); do printf 'out\\n'; done",
+            context(512),
+        )
+        .await,
+    );
+    let spill = output
+        .stdout
+        .spill_path
+        .expect("relative bash_log_dir should create a spill log");
+    let expected_dir = dir.path().canonicalize().unwrap().join(".spill-logs");
+    assert_eq!(spill.parent(), Some(expected_dir.as_path()));
+    assert_eq!(
+        std::fs::read_to_string(&spill).unwrap(),
+        "out\n".repeat(200)
+    );
+}
+
+#[tokio::test]
+async fn cancelled_read_and_prestart_write_return_failed_not_uncertain() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.txt"), "hello\n").unwrap();
+    let tools = LocalTools::new(dir.path()).unwrap();
+
+    let ctx = context(4096);
+    ctx.cancellation.cancel();
+    let read_err = tools
+        .read()
+        .execute(json!({"file_path": "a.txt"}), ctx.clone())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(read_err, crate::ToolError::Failed(_)),
+        "cancelled read must return Failed, got {read_err:?}"
+    );
+
+    let write_err = tools
+        .write()
+        .execute(json!({"file_path": "b.txt", "content": "x"}), ctx)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(write_err, crate::ToolError::Failed(_)),
+        "pre-start cancelled write must return Failed, got {write_err:?}"
+    );
+}

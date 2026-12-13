@@ -32,13 +32,21 @@
 # Bash 3.2 compatible: no associative arrays, no ${var,,}, no mapfile.
 set -euo pipefail
 
-REPO="${ABYLAB_REPO:-zhang0098/abylab}"
+DEFAULT_REPO="zhang0098/abylab"
+REPO="${ABYLAB_REPO:-$DEFAULT_REPO}"
 BIN_NAME="abylab"
 VERSION="${ABYLAB_VERSION:-latest}"
-BIN_DIR="${ABYLAB_BIN_DIR:-${HOME:?HOME is not set}/.local/bin}"
-# `${VAR-default}`, not `${VAR:-default}`: an explicitly empty ABYLAB_MIRROR is
-# how a caller opts out of the mirror.
-MIRROR="${ABYLAB_MIRROR-https://abylab.ai/downloads}"
+BIN_DIR="${ABYLAB_BIN_DIR:-}"
+# Only default to the official abylab.ai mirror when installing from the
+# official repo (unless ABYLAB_MIRROR or --mirror was explicitly provided).
+# An explicitly empty ABYLAB_MIRROR opts out of the mirror.
+if [ "${ABYLAB_MIRROR+set}" = set ]; then
+    MIRROR="$ABYLAB_MIRROR"
+elif [ "$REPO" = "$DEFAULT_REPO" ]; then
+    MIRROR="https://abylab.ai/downloads"
+else
+    MIRROR=''
+fi
 MIRROR_ON=1
 MODIFY_PATH=1
 PATH_FILE=''
@@ -158,6 +166,11 @@ while [ $# -gt 0 ]; do
         *) die "unknown option: $1 (try --help)" ;;
     esac
 done
+
+MIRROR="${MIRROR%/}"
+if [ -z "$BIN_DIR" ]; then
+    BIN_DIR="${HOME:?HOME is not set}/.local/bin"
+fi
 
 case "$BIN_DIR" in
     /*) ;;
@@ -318,8 +331,7 @@ install_binary() {
     fi
     if [ ! -w "$BIN_DIR" ]; then
         die "$BIN_DIR is not writable.
-       Pick a directory you own (--bin-dir ~/bin) or install by hand:
-       sudo install -m 0755 $src $dst"
+       Pick a directory you own (--bin-dir ~/bin) or re-run the installer with sudo."
     fi
     stage=$(mktemp "$BIN_DIR/.${BIN_NAME}.XXXXXX") || die "could not stage $dst"
     if ! install -m 0755 "$src" "$stage"; then
@@ -369,14 +381,16 @@ rc_files() {
     esac
 }
 
-# fish spells this differently. The login shell decides, except when
-# --path-file points at a fish config.
+# fish spells this differently. An explicit target file's extension/name takes
+# priority over $SHELL so `--path-file ~/.bashrc` under fish still writes POSIX
+# syntax; otherwise fall back to the login shell.
 fish_syntax() { # file
-    case "${SHELL##*/}" in
-        fish) return 0 ;;
-    esac
     case "$1" in
         *.fish) return 0 ;;
+        *.sh | *.bash | *.zsh | *bashrc | *zshrc | *profile | *zprofile) return 1 ;;
+    esac
+    case "${SHELL:-}" in
+        */fish | fish) return 0 ;;
     esac
     return 1
 }
@@ -441,8 +455,7 @@ wire_path() { # dry_run
     esac
     if [ "$MODIFY_PATH" = 0 ]; then
         printf '\n%s%s is not on your PATH.%s Add it:\n' "$BOLD" "$BIN_DIR" "$OFF"
-        # shellcheck disable=SC2016  # $PATH is literal: the user pastes this line
-        printf '\n    export PATH="%s:$PATH"\n' "$BIN_DIR"
+        printf '\n    %s\n' "$(path_line "$BIN_DIR" "${PATH_FILE:-}")"
         return 0
     fi
     if [ "$1" = 1 ]; then
@@ -498,6 +511,11 @@ main() {
         return 0
     fi
 
+    if [ -d "$BIN_DIR" ] && [ ! -w "$BIN_DIR" ]; then
+        die "$BIN_DIR is not writable.
+       Pick a directory you own (--bin-dir ~/bin) or re-run the installer with sudo."
+    fi
+
     tmp=$(mktemp -d) || die "cannot create a temporary directory"
     # shellcheck disable=SC2064  # $tmp is expanded now on purpose
     trap "rm -rf '$tmp'" EXIT
@@ -507,23 +525,31 @@ main() {
     # Keep the downloader's own message (DNS failure, 404, …) and fold it into
     # our error instead of letting a bare "curl: (22)" escape.
     if ! dl_error=$(http_download "$base/$asset" "$tarball" 2>&1); then
+        rm -f "$tarball"
         # A mirror that is down or has dropped the file must not cost the user
         # the install: GitHub Releases is the source of record.
         if [ "$mirrored" = 1 ]; then
             note "mirror download failed — trying GitHub Releases"
-            rm -f "$tarball"
             tag=$(resolve_tag) || die "mirror download failed: $MIRROR/latest/$asset
        ${dl_error:-unknown download error}"
             asset="${BIN_NAME}-${tag}-${target}.tar.gz"
             base="https://github.com/${REPO}/releases/download/${tag}"
             tarball="$tmp/$asset"
-            dl_error=$(http_download "$base/$asset" "$tarball" 2>&1) || true
-        fi
-        [ -s "$tarball" ] || die "download failed: $base/$asset
+            if ! dl_error=$(http_download "$base/$asset" "$tarball" 2>&1); then
+                rm -f "$tarball"
+                die "download failed: $base/$asset
        ${dl_error:-unknown download error}
        Check that '$tag' has a build for $target:
        https://github.com/${REPO}/releases/tag/${tag}"
+            fi
+        else
+            die "download failed: $base/$asset
+       ${dl_error:-unknown download error}
+       Check that '$tag' has a build for $target:
+       https://github.com/${REPO}/releases/tag/${tag}"
+        fi
     fi
+    [ -s "$tarball" ] || die "download failed: $base/$asset (empty response)"
 
     if [ "$VERIFY" = 1 ]; then
         sums="$tmp/SHA256SUMS"

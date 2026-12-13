@@ -10,6 +10,7 @@ use crate::runtime::RuntimeConfig;
 pub struct Controller {
     cmd_tx: Sender<Cmd>,
     aby: Option<Arc<abylab_backend::DriverHandle>>,
+    join: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Controller {
@@ -35,18 +36,23 @@ impl Controller {
             Ok(handle) => {
                 let handle = Arc::new(handle);
                 let loop_handle = Arc::clone(&handle);
-                std::thread::Builder::new()
+                let join = std::thread::Builder::new()
                     .name("dsh-controller".into())
                     .spawn(move || aby_loop(bus, cmd_rx, loop_handle))
                     .expect("spawn aby controller");
                 Controller {
                     cmd_tx,
                     aby: Some(handle),
+                    join: Some(join),
                 }
             }
             Err(err) => {
                 let _ = bus.send(AppEvent::Ctl(CtlEvent::Error(err)));
-                Controller { cmd_tx, aby: None }
+                Controller {
+                    cmd_tx,
+                    aby: None,
+                    join: None,
+                }
             }
         }
     }
@@ -63,6 +69,18 @@ impl Controller {
             return true;
         }
         false
+    }
+}
+
+impl Drop for Controller {
+    fn drop(&mut self) {
+        if let Some(aby) = self.aby.take() {
+            aby.shutdown();
+        }
+        let _ = self.cmd_tx.send(Cmd::Shutdown);
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
     }
 }
 
@@ -405,13 +423,27 @@ fn translate_backend(event: abylab_backend::Event) -> Vec<AppEvent> {
 #[cfg(test)]
 pub(crate) fn test_controller() -> (Controller, Receiver<Cmd>) {
     let (cmd_tx, cmd_rx) = mpsc::channel();
-    (Controller { cmd_tx, aby: None }, cmd_rx)
+    (
+        Controller {
+            cmd_tx,
+            aby: None,
+            join: None,
+        },
+        cmd_rx,
+    )
 }
 
 #[cfg(test)]
 pub(crate) fn test_interruptible_controller() -> (Controller, Receiver<Cmd>) {
     let (cmd_tx, cmd_rx) = mpsc::channel();
-    (Controller { cmd_tx, aby: None }, cmd_rx)
+    (
+        Controller {
+            cmd_tx,
+            aby: None,
+            join: None,
+        },
+        cmd_rx,
+    )
 }
 
 #[cfg(test)]

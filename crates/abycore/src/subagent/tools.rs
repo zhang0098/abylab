@@ -175,7 +175,7 @@ impl Tool for DelegationTool {
                     };
                     let token = context.cancellation.child_token();
                     let _cancel_on_drop = token.clone().drop_guard();
-                    let info = manager
+                    let (info, entry) = manager
                         .start(
                             parent,
                             request,
@@ -186,7 +186,6 @@ impl Tool for DelegationTool {
                     if args.run_in_background {
                         Ok(render_info(&info, false))
                     } else {
-                        let entry = manager.entry(&info.id).map_err(failed)?;
                         drop(manager);
                         let info = entry.wait().await;
                         Ok(render_info(&info, true))

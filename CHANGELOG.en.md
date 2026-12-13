@@ -11,6 +11,13 @@ uninstall) live in
 
 ## [Unreleased]
 
+## [0.1.31] - 2026-12-13
+
+- **Core & persistence fixes (`abycore`)**: fixed stall timeout sleeping from `Instant::now()` instead of last progress (which could wait up to 2× `RunOptions::timeout`), relative `bash_log_dir` failing silently on Unix, read-only filesystem tools returning `Uncertain` on cancel/timeout, and `SessionWriter::rewrite()` adopting existing logs too late. Also enforced `ModelRequest` checkpoint barriers on compaction, refreshed forked subagent history after view policy changes, ignored indented nested YAML keys in skill frontmatter, closed a foreground subagent archival race, and bounded archived subagent retention.
+- **Backend & queue fixes (`abylab-backend`)**: advanced overflow compaction strictly past `compacted_through`, preempted deferred commands on shutdown, unbound deleted sessions and validated clients before writing empty session files, drained stale idle interrupts before goal rounds, validated `SetApiKey` before mutating live key state, cleared stuck `in_flight` rows on `DeliverQueued` failures, raised the mid-turn image budget for steered images, and canonicalized workspace paths in `queue_store`.
+- **TUI & uninstall fixes (`abylab-tui`)**: fixed transcript cell index remapping in `fold_queue` and `/clear`, handled `Ctrl+Enter` and disarmed `Ctrl+D` delete confirmation during queue edits, fixed multi-byte UTF-8 truncation in streamed Bash tool titles, stopped splitting unquoted `@` paths containing `@`, redacted `/login <apikey>` from input history, tightened modal click/paste isolation, expanded tabs and checked border styles in markdown tables, normalized CSI-u/Kitty uppercase modified chords, and prevented `--uninstall` from removing Homebrew/Linuxbrew/NixOS symlinks or skipping intermediate hops.
+- **Installer fixes (`install.sh`)**: disabled the default `abylab.ai` mirror when `ABYLAB_REPO` is overridden, rejected truncated/partial downloads cleanly, pre-checked `$BIN_DIR` writability without referencing deleted temp paths, and fixed `fish_syntax`, `--no-path`, trailing slashes on `ABYLAB_MIRROR`, and `--help` when `HOME` is unset.
+
 ## [0.1.30] - 2026-12-13
 
 - `/model` and `/effort` now switch mid-session in place: conversation history,
@@ -783,7 +790,8 @@ First release: the abycore agent SDK, the abylab-backend driver and the
 abylab-tui canvas (composer card, markdown, palettes, `@` file mentions, image
 thumbnails), plus the one-line installer and the release pipeline.
 
-[Unreleased]: https://github.com/zhang0098/abylab/compare/v0.1.30...HEAD
+[Unreleased]: https://github.com/zhang0098/abylab/compare/v0.1.31...HEAD
+[0.1.31]: https://github.com/zhang0098/abylab/compare/v0.1.30...v0.1.31
 [0.1.30]: https://github.com/zhang0098/abylab/compare/v0.1.29...v0.1.30
 [0.1.29]: https://github.com/zhang0098/abylab/compare/v0.1.28...v0.1.29
 [0.1.28]: https://github.com/zhang0098/abylab/compare/v0.1.27...v0.1.28

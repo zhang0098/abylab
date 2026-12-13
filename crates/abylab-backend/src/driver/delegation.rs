@@ -48,8 +48,30 @@ impl DelegationSessions {
             .iter()
             .cloned()
             .collect();
+        for root in &roots {
+            agents.close_session(root);
+        }
+        // Drop retired roots once none of their descendants remain live so
+        // `retired` and `roots` stay bounded over long-lived processes.
+        let live = agents.list();
+        let parents: HashMap<&str, &str> = live
+            .iter()
+            .map(|info| (info.id.as_str(), info.parent_id.as_str()))
+            .collect();
+        let mut active_roots = HashSet::new();
+        for info in &live {
+            let mut cursor = info.parent_id.as_str();
+            while let Some(&next) = parents.get(cursor) {
+                cursor = next;
+            }
+            active_roots.insert(cursor);
+        }
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         for root in roots {
-            agents.close_session(&root);
+            if !active_roots.contains(root.as_str()) {
+                state.retired.remove(&root);
+                state.roots.remove(&root);
+            }
         }
     }
 }

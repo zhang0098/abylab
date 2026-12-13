@@ -106,6 +106,7 @@ impl LocalSession {
 pub(super) struct Workspace {
     pub config: LocalToolConfig,
     pub capability_root: PathBuf,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub workspace_path: PathBuf,
     pub writable_roots: Vec<PathBuf>,
     pub directory: Dir,
@@ -147,6 +148,7 @@ impl Workspace {
         self.capability_root.join(path)
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn workspace_child(&self, path: impl AsRef<Path>) -> PathBuf {
         self.workspace_path.join(path)
     }
@@ -224,14 +226,18 @@ impl Workspace {
                 prefix.push(part);
                 if let Ok(target) = self.directory.read_link_contents(&prefix) {
                     let mut target = if target.is_absolute() {
-                        target
+                        let stripped = target
                             .strip_prefix(&self.capability_root)
                             .map_err(|_| {
                                 failed(
                                     "symbolic link points outside the local filesystem capability root",
                                 )
-                            })?
-                            .to_owned()
+                            })?;
+                        if stripped.as_os_str().is_empty() {
+                            PathBuf::from(".")
+                        } else {
+                            stripped.to_owned()
+                        }
                     } else {
                         prefix.parent().unwrap_or(Path::new(".")).join(target)
                     };
@@ -286,6 +292,7 @@ pub(super) struct Operation {
     pub deadline: Instant,
     pub output_limit: usize,
     pub session: Arc<LocalSession>,
+    pub mutation: bool,
 }
 impl Operation {
     /// Whether cancellation or the deadline has already fired. Callers that
@@ -297,9 +304,22 @@ impl Operation {
 
     pub fn check(&self) -> ToolResult<()> {
         if self.interrupted() {
-            return Err(ToolError::Uncertain(
-                "local operation interrupted; verify any filesystem changes before continuing"
-                    .into(),
+            return Err(if self.mutation {
+                ToolError::Uncertain(
+                    "local operation interrupted; verify any filesystem changes before continuing"
+                        .into(),
+                )
+            } else {
+                ToolError::Failed("local read operation interrupted".into())
+            });
+        }
+        Ok(())
+    }
+
+    fn check_before_start(&self) -> ToolResult<()> {
+        if self.interrupted() {
+            return Err(ToolError::Failed(
+                "local operation interrupted before starting".into(),
             ));
         }
         Ok(())
@@ -324,10 +344,11 @@ where
         deadline: context.deadline,
         output_limit: workspace.output_limit(&context),
         session: context.local_session.clone(),
+        mutation,
     };
-    operation.check()?;
+    operation.check_before_start()?;
     let handle = tokio::task::spawn_blocking(move || {
-        operation.check()?;
+        operation.check_before_start()?;
         let path = workspace.resolve(&input)?;
         if mutation {
             workspace.enforce_mutation(&path)?;
@@ -336,14 +357,26 @@ where
         let _lock = lock
             .as_ref()
             .map(|lock| lock.lock().unwrap_or_else(|p| p.into_inner()));
-        operation.check()?;
+        operation.check_before_start()?;
         work(&workspace, &path, &operation)
     });
     tokio::select! {
         biased;
-        _ = cancellation.cancelled() => Err(ToolError::Uncertain("local operation cancelled; verify its result".into())),
-        _ = tokio::time::sleep_until(context.deadline) => Err(ToolError::Uncertain("local operation timed out; verify its result".into())),
-        result = handle => result.map_err(|_| ToolError::Uncertain("filesystem worker failed; verify its result".into()))?,
+        _ = cancellation.cancelled() => Err(if mutation {
+            ToolError::Uncertain("local operation cancelled; verify its result".into())
+        } else {
+            ToolError::Failed("local read operation cancelled".into())
+        }),
+        _ = tokio::time::sleep_until(context.deadline) => Err(if mutation {
+            ToolError::Uncertain("local operation timed out; verify its result".into())
+        } else {
+            ToolError::Failed("local read operation timed out".into())
+        }),
+        result = handle => result.map_err(|_| if mutation {
+            ToolError::Uncertain("filesystem worker failed; verify its result".into())
+        } else {
+            ToolError::Failed("filesystem worker failed".into())
+        })?,
     }
 }
 

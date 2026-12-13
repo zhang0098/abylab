@@ -304,10 +304,13 @@ impl Entry {
     }
 }
 
+const MAX_ARCHIVED_SUBAGENTS: usize = 256;
+
 #[derive(Default)]
 struct Store {
     entries: BTreeMap<String, Arc<Entry>>,
     archived: BTreeMap<String, SubagentInfo>,
+    archived_order: VecDeque<String>,
     closed: bool,
 }
 
@@ -367,7 +370,15 @@ fn close_entry(store: &mut Store, id: &str) -> Result<SubagentInfo> {
         }
     }
     store.entries.remove(id);
-    store.archived.insert(id.into(), info.clone());
+    if store.archived.insert(id.into(), info.clone()).is_none() {
+        store.archived_order.push_back(id.into());
+        while store.archived.len() > MAX_ARCHIVED_SUBAGENTS {
+            let Some(oldest) = store.archived_order.pop_front() else {
+                break;
+            };
+            store.archived.remove(&oldest);
+        }
+    }
     Ok(info)
 }
 
@@ -428,12 +439,14 @@ impl Subagents {
     /// Start a continuable background child using the parent's current capabilities.
     /// No network request is made until the new Tokio task is scheduled.
     pub fn start(&self, parent: &Agent, request: SubagentRequest) -> Result<SubagentInfo> {
-        self.0.start(
-            &parent.subagent_parent(),
-            request,
-            None,
-            parent.subagent_manager.is_some(),
-        )
+        self.0
+            .start(
+                &parent.subagent_parent(),
+                request,
+                None,
+                parent.subagent_manager.is_some(),
+            )
+            .map(|(info, _)| info)
     }
 
     /// Host access spans all children in this manager; model tools enforce lineage.
@@ -512,9 +525,13 @@ impl Subagents {
         Ok(committed)
     }
 
-    /// Forget a settled leaf. Children must be forgotten first to preserve control ancestry.
+    /// Forget a settled leaf (or an archived summary). Children must be forgotten first to preserve control ancestry.
     pub fn forget(&self, id: &str) -> Result<()> {
         let mut store = self.0.store.lock().unwrap_or_else(|p| p.into_inner());
+        if store.archived.remove(id).is_some() {
+            store.archived_order.retain(|archived_id| archived_id != id);
+            return Ok(());
+        }
         let entry = store
             .entries
             .get(id)
@@ -674,7 +691,7 @@ impl Manager {
         request: SubagentRequest,
         foreground: Option<CancellationToken>,
         notify_parent: bool,
-    ) -> Result<SubagentInfo> {
+    ) -> Result<(SubagentInfo, Arc<Entry>)> {
         request.validate()?;
         if parent.subagent_manager.is_some_and(|id| id != self.id) {
             return Err(invalid(
@@ -771,14 +788,14 @@ impl Manager {
         let _ = self.events.send(SubagentEvent::Started(info.clone()));
         runtime::launch(
             &runtime,
-            entry,
+            entry.clone(),
             agent,
             Some(request.prompt),
             self.config.run_options.clone(),
             foreground,
             self.events.clone(),
         );
-        Ok(info)
+        Ok((info, entry))
     }
 
     fn send_message(&self, id: &str, message: String) -> Result<()> {

@@ -64,22 +64,23 @@ impl QueueView {
         self.steering.clear();
     }
     pub(crate) fn remap(&mut self, shift: &crate::transcript::CellShift, skip: Option<usize>) {
-        let remap = |cells: &mut Vec<usize>| {
-            cells.retain_mut(|index| match shift.map(*index) {
-                Some(at) => {
-                    *index = at;
-                    true
-                }
-                None => false,
-            });
-        };
         for (index, row) in self.rows.iter_mut().enumerate() {
             if Some(index) != skip {
-                remap(&mut row.cells);
+                remap_cells(&mut row.cells, shift);
             }
         }
         for row in self.steering.values_mut() {
-            remap(&mut row.cells);
+            remap_cells(&mut row.cells, shift);
         }
     }
+}
+
+pub(crate) fn remap_cells(cells: &mut Vec<usize>, shift: &crate::transcript::CellShift) {
+    cells.retain_mut(|index| match shift.map(*index) {
+        Some(at) => {
+            *index = at;
+            true
+        }
+        None => false,
+    });
 }

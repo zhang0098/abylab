@@ -153,7 +153,9 @@ fn read_candidate(
         Ok(Some(content)) => {
             // Only deduplicate identical paths across global/project discovery;
             // the same contents in different directory scopes remain meaningful.
-            let absolute = std::path::absolute(&path).unwrap_or_else(|_| path.clone());
+            let absolute = fs::canonicalize(&path)
+                .or_else(|_| std::path::absolute(&path))
+                .unwrap_or_else(|_| path.clone());
             if paths.insert(absolute) {
                 files.push(InstructionFile {
                     path,

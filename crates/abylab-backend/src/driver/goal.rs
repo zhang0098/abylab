@@ -193,6 +193,8 @@ pub(super) async fn drive_rounds(
     ctx: &mut TurnCtx<'_>,
     ctl: &impl Fn(CtlEvent),
 ) {
+    // Discard stale idle interrupts before round 1 starts.
+    while ctx.interrupt_rx.try_recv().is_ok() {}
     run_rounds(agent, ctx, ctl).await;
     // No return path may leave a stopped host loop advertising an active goal.
     if agent
@@ -231,6 +233,7 @@ async fn run_rounds(agent: &mut SessionAgent, ctx: &mut TurnCtx<'_>, ctl: &impl 
             return;
         }
         if ctx.interrupt_rx.try_recv().is_ok() {
+            while ctx.interrupt_rx.try_recv().is_ok() {}
             let _ = agent.update_goal(
                 GoalStatus::Paused,
                 Some("interrupted; use /goal resume".into()),

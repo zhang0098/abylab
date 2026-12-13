@@ -527,6 +527,30 @@ fn draw_composer(f: &mut Frame, app: &mut App, area: Rect) {
     );
 }
 
+fn active_model_label(app: &App) -> Option<String> {
+    app.session_bound.then(|| {
+        app.selected_model
+            .clone()
+            .or_else(|| app.transcript.last_model.clone())
+            .unwrap_or_else(|| app.cfg.model.clone())
+    })
+}
+
+fn vim_mode_chip(app: &App) -> Option<Span<'static>> {
+    if !app.vim.is_active() {
+        return None;
+    }
+    let theme = app.theme;
+    let (label, color) = match app.vim.mode {
+        crate::input::VimMode::Insert => ("-- INSERT --", theme.caption),
+        _ => ("-- NORMAL --", theme.brand),
+    };
+    Some(Span::styled(
+        format!("{label} "),
+        Style::default().fg(color).add_modifier(Modifier::BOLD),
+    ))
+}
+
 /// Meta row: run state + mode/permission chips left, model right,
 /// collision-aware. The boxed layout renders this line on the bottom
 /// border (`title_bottom`); the borderless fallback draws it as an inner
@@ -538,39 +562,55 @@ fn meta_line(app: &App, width: usize) -> Line<'static> {
     let lw = left.width();
     let rw: usize = right_spans.iter().map(|s| s.content.width()).sum();
     if lw + rw + 2 > width {
-        // Drop the contextual hints first, but keep the scroll position
-        // beside the model so a longer left-side mode label never hides it.
-        let shown_model = app
-            .transcript
-            .last_model
-            .clone()
-            .unwrap_or_else(|| app.cfg.model.clone());
+        // Drop the contextual hints first, but keep the vim mode indicator and
+        // scroll position beside the model when space permits.
+        let shown_model = active_model_label(app);
+        let vim = vim_mode_chip(app);
         let mut compact = Vec::new();
+        if let Some(chip) = &vim {
+            compact.push(chip.clone());
+        }
         if app.scroll_up > 0 {
             let tone = if app.hover_scroll_btn {
                 theme.fg
             } else {
                 theme.caption
             };
+            let suffix = if shown_model.is_some() { " · " } else { " " };
             compact.push(Span::styled(
-                format!("↓ {} · ", app.scroll_up),
+                format!("↓ {}{suffix}", app.scroll_up),
                 Style::default().fg(tone),
             ));
         }
-        compact.push(Span::styled(
-            format!("{shown_model} "),
-            Style::default().fg(theme.fg_tertiary),
-        ));
-        let compact_width = span_widths(&compact);
-        if lw + compact_width + 2 <= width {
-            right_spans = compact;
-        } else if lw + shown_model.width() + 3 <= width {
-            right_spans = vec![Span::styled(
-                format!("{shown_model} "),
+        if let Some(model) = &shown_model {
+            compact.push(Span::styled(
+                format!("{model} "),
                 Style::default().fg(theme.fg_tertiary),
-            )];
+            ));
+        }
+        let compact_width = span_widths(&compact);
+        if !compact.is_empty() && lw + compact_width + 2 <= width {
+            right_spans = compact;
         } else {
-            right_spans = Vec::new();
+            let mut minimal = Vec::new();
+            if let Some(chip) = vim {
+                minimal.push(chip);
+            }
+            if let Some(model) = shown_model {
+                minimal.push(Span::styled(
+                    format!("{model} "),
+                    Style::default().fg(theme.fg_tertiary),
+                ));
+            }
+            if !minimal.is_empty() && lw + span_widths(&minimal) + 2 <= width {
+                right_spans = minimal;
+            } else if let Some(chip) =
+                vim_mode_chip(app).filter(|chip| lw + chip.content.width() + 2 <= width)
+            {
+                right_spans = vec![chip];
+            } else {
+                right_spans = Vec::new();
+            }
         }
     }
     let rw: usize = right_spans.iter().map(|s| s.content.width()).sum();
@@ -817,15 +857,8 @@ fn status_right(app: &App) -> Vec<Span<'static>> {
     let mut spans: Vec<Span> = vec![Span::raw(" ")];
     // `/vim` is modal, so the row has to say which mode the keys are in:
     // normal mode swallows the letters a reader would expect to type.
-    if app.vim.is_active() {
-        let (label, color) = match app.vim.mode {
-            crate::input::VimMode::Insert => ("-- INSERT --", theme.caption),
-            _ => ("-- NORMAL --", theme.brand),
-        };
-        spans.push(Span::styled(
-            format!("{label} "),
-            Style::default().fg(color).add_modifier(Modifier::BOLD),
-        ));
+    if let Some(chip) = vim_mode_chip(app) {
+        spans.push(chip);
     }
     if app.scroll_up > 0 {
         // The chip is a button: the meta row's `↓ N` jumps back to the tail,
@@ -841,14 +874,7 @@ fn status_right(app: &App) -> Vec<Span<'static>> {
         ));
     }
     spans.extend(context_hints(app));
-    if app.session_bound {
-        // Chip precedence: an explicit /model pick (until a turn realizes it)
-        // → the model that actually streamed last → the configured default.
-        let shown_model = app
-            .selected_model
-            .clone()
-            .or_else(|| app.transcript.last_model.clone())
-            .unwrap_or_else(|| app.cfg.model.clone());
+    if let Some(shown_model) = active_model_label(app) {
         spans.push(Span::styled(
             shown_model,
             Style::default().fg(theme.fg_tertiary),
@@ -1234,14 +1260,16 @@ fn ellipsize_line(line: Line<'static>, max_width: usize, style: Style) -> Line<'
     }
     let mut spans = Vec::new();
     let mut remaining = max_width - 1;
-    for span in line.spans {
+    'spans: for span in line.spans {
         if remaining == 0 {
             break;
         }
         let mut text = String::new();
+        let mut overflowed = false;
         for ch in span.content.chars() {
             let width = UnicodeWidthChar::width(ch).unwrap_or(0);
             if width > remaining {
+                overflowed = true;
                 break;
             }
             text.push(ch);
@@ -1249,6 +1277,9 @@ fn ellipsize_line(line: Line<'static>, max_width: usize, style: Style) -> Line<'
         }
         if !text.is_empty() {
             spans.push(Span::styled(text, span.style));
+        }
+        if overflowed {
+            break 'spans;
         }
     }
     spans.push(Span::styled("…", style));
@@ -1862,6 +1893,14 @@ fn draw_model_picker(f: &mut Frame, app: &mut App, screen: Rect) {
     // (marker `▸ ` on the picked row), the label column is fixed-width so
     // metas line up, and the meta column absorbs the remaining width —
     // row highlight paints the whole line, scrollbar gutter included.
+    let inner_w = (w as usize).saturating_sub(2 + usize::from(overflow) + 2);
+    let label_col = items
+        .iter()
+        .map(|item| item.label.width() + if is_current(item) { 2 } else { 0 })
+        .max()
+        .unwrap_or(0)
+        .max(crate::app::PICKER_LABEL_COL)
+        .min(inner_w.max(1));
     let mut rows = Vec::with_capacity(item_count);
     for item in &items {
         // The current model/mode gets a ✓ pinned to its label — it survives
@@ -1873,7 +1912,7 @@ fn draw_model_picker(f: &mut Frame, app: &mut App, screen: Rect) {
         };
         rows.push(Row::new(vec![
             Cell::from(Span::styled(
-                pad_to_width(&label, crate::app::PICKER_LABEL_COL),
+                pad_to_width(&label, label_col),
                 Style::default().fg(theme.fg_secondary),
             )),
             Cell::from(Span::styled(
@@ -1892,10 +1931,7 @@ fn draw_model_picker(f: &mut Frame, app: &mut App, screen: Rect) {
     // to the ends), matching the old ListView behavior.
     let table = Table::new(
         rows,
-        [
-            Constraint::Length(crate::app::PICKER_LABEL_COL as u16),
-            Constraint::Min(0),
-        ],
+        [Constraint::Length(label_col as u16), Constraint::Min(0)],
     )
     .block(block)
     .column_spacing(0)
@@ -2201,7 +2237,20 @@ fn draw_user_question(f: &mut Frame, app: &mut App, screen: Rect) {
 
 fn shorten_home(path: &str) -> String {
     match std::env::var("HOME") {
-        Ok(home) if path.starts_with(&home) => format!("~{}", &path[home.len()..]),
+        Ok(home) if !home.is_empty() => {
+            let home = home.trim_end_matches('/');
+            if home.is_empty() {
+                return path.to_string();
+            }
+            if path == home {
+                "~".to_string()
+            } else if let Some(rest) = path.strip_prefix(home).filter(|rest| rest.starts_with('/'))
+            {
+                format!("~{rest}")
+            } else {
+                path.to_string()
+            }
+        }
         _ => path.to_string(),
     }
 }

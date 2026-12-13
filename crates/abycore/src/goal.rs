@@ -419,6 +419,9 @@ impl Tool for UpdateGoalTool {
                 "status must be paused, blocked or complete; only the host can resume",
             ));
         }
+        if object.get("note").is_some_and(|note| !note.is_string()) {
+            return Err(tool_error("note must be a string"));
+        }
         Ok(())
     }
 

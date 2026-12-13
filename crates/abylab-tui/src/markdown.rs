@@ -25,7 +25,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use tui_markdown::{AlertKind, ImageFallback, Options, StyleSheet};
 use unicode_segmentation::UnicodeSegmentation;
-use unicode_width::UnicodeWidthStr;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use std::borrow::Cow;
 
@@ -149,7 +149,7 @@ pub fn render(text: &str, theme: &Theme, width: usize) -> Vec<Line<'static>> {
         // table to the chat width (soft-wrapping cell text across box rows)
         // needs all rows before the layout is known. Quote/list prefixes are
         // split off first and re-applied as a paint-time indent.
-        if let Some((lead, first)) = table_lead(&body) {
+        if let Some((lead, first)) = table_lead(&body, theme) {
             let indent = prefix_width(&prefix) + lead;
             let mut prefix_spans: Vec<Span<'static>> = prefix
                 .iter()
@@ -485,13 +485,17 @@ fn flush_table(
 /// when that character opens a table frame line (`┌`/`│`/`├`/`└`). The
 /// spaces are tui-markdown's list-continuation indent; blockquote/list
 /// markers were already split off by `split_prefix`.
-fn table_lead(body: &[Seg]) -> Option<(usize, char)> {
+fn table_lead(body: &[Seg], theme: &Theme) -> Option<(usize, char)> {
+    let border_style = Style::default().fg(theme.border);
     let mut lead = 0usize;
     for seg in body {
         for c in seg.text.chars() {
             if c == ' ' {
                 lead += 1;
             } else {
+                if seg.style != border_style {
+                    return None;
+                }
                 return match c {
                     '┌' | '│' | '├' | '└' => Some((lead, c)),
                     _ => None,
@@ -537,7 +541,7 @@ fn prefix_width(prefix: &[Seg]) -> usize {
 /// each cell's text soft-wraps across box rows, so long cells read in full
 /// instead of truncating with an ellipsis.
 fn render_table(buf: TableBuffer, theme: &Theme, width: usize) -> Vec<Line<'static>> {
-    let Some((header, body)) = parse_table(&buf.lines) else {
+    let Some((header, body)) = parse_table(&buf.lines, theme) else {
         return paint_fit(&buf, theme, width);
     };
     let cols = header
@@ -629,19 +633,25 @@ fn prefix_line(mut line: Line<'static>, prefix: &[Span<'static>]) -> Line<'stati
 /// rows (one physical line each — tui-markdown never wraps cells), and the
 /// first `├` closes the header. Returns `None` when the block is not a
 /// well-formed frame (no `┌` opener), falling back to the verbatim paint.
-fn parse_table(lines: &[TableLine]) -> Option<(Vec<TableRow>, Vec<TableRow>)> {
+fn parse_table(lines: &[TableLine], theme: &Theme) -> Option<(Vec<TableRow>, Vec<TableRow>)> {
+    let border_style = Style::default().fg(theme.border);
     let mut header: Vec<TableRow> = Vec::new();
     let mut body: Vec<TableRow> = Vec::new();
     let mut in_body = false;
     let mut opened = false;
     for line in lines {
-        match line.segs.first().and_then(|s| s.text.chars().next()) {
+        let first = line
+            .segs
+            .first()
+            .filter(|s| s.style == border_style)
+            .and_then(|s| s.text.chars().next());
+        match first {
             Some('┌') => opened = true,
             Some('├') => in_body = true,
             Some('│') => {
                 let row = TableRow {
                     prefix: line.prefix.clone(),
-                    cells: parse_row(&line.segs),
+                    cells: parse_row(&line.segs, border_style),
                 };
                 if in_body {
                     body.push(row);
@@ -655,15 +665,16 @@ fn parse_table(lines: &[TableLine]) -> Option<(Vec<TableRow>, Vec<TableRow>)> {
     opened.then_some((header, body))
 }
 
-/// Split one rendered row into cells: spans of bare `│` delimit cells; the
-/// all-space padding spans at each cell edge are stripped but measured —
-/// together they reveal the column's source alignment.
-fn parse_row(segs: &[Seg]) -> Vec<TableCell> {
+/// Split one rendered row into cells: spans of bare `│` styled with the table
+/// border color delimit cells; the all-space padding spans at each cell edge
+/// are stripped but measured — together they reveal the column's source alignment.
+fn parse_row(segs: &[Seg], border_style: Style) -> Vec<TableCell> {
     let mut cells: Vec<TableCell> = Vec::new();
     let mut cur: Vec<Seg> = Vec::new();
     let mut in_cell = false;
     for seg in segs {
-        if !seg.text.is_empty() && seg.text.chars().all(|c| c == '│') {
+        if seg.style == border_style && !seg.text.is_empty() && seg.text.chars().all(|c| c == '│')
+        {
             if in_cell {
                 cells.push(finish_cell(&mut cur));
             }
@@ -856,11 +867,13 @@ fn paint_fit(buf: &TableBuffer, theme: &Theme, width: usize) -> Vec<Line<'static
 /// so separators always line up with the cells.
 fn table_row_separator(row: &Line, theme: &Theme) -> Line<'static> {
     // Display columns where the row's `│` borders sit.
+    let border_style = Style::default().fg(theme.border);
     let mut bars: Vec<usize> = Vec::new();
     let mut w = 0usize;
     for s in &row.spans {
+        let is_border = s.style == border_style;
         for c in s.content.graphemes(true) {
-            if c == "│" {
+            if is_border && c == "│" {
                 bars.push(w);
             }
             w += UnicodeWidthStr::width(c);
@@ -1145,6 +1158,27 @@ fn code_frame_row(line: Line<'static>, inner: usize, theme: &Theme) -> Line<'sta
     Line::from(spans)
 }
 
+fn expand_tabs_4(s: &str) -> String {
+    if !s.contains('\t') {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut col = 0usize;
+    for ch in s.chars() {
+        if ch == '\t' {
+            let pad = 4 - (col % 4);
+            for _ in 0..pad {
+                out.push(' ');
+            }
+            col += pad;
+        } else {
+            out.push(ch);
+            col += UnicodeWidthChar::width(ch).unwrap_or(0);
+        }
+    }
+    out
+}
+
 /// Hard-wrap preformatted text, preserving every character — including
 /// leading and repeated whitespace that the prose wrapper would collapse.
 fn wrap_pre(segs: Vec<Seg>, width: usize) -> Vec<Line<'static>> {
@@ -1155,7 +1189,8 @@ fn wrap_pre(segs: Vec<Seg>, width: usize) -> Vec<Line<'static>> {
     let mut style = segs.first().map(|s| s.style).unwrap_or_default();
     let mut w = 0usize;
     for seg in segs {
-        for c in seg.text.graphemes(true) {
+        let expanded = expand_tabs_4(&seg.text);
+        for c in expanded.graphemes(true) {
             let cw = UnicodeWidthStr::width(c);
             if w + cw > width && w > 0 {
                 if !buf.is_empty() {

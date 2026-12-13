@@ -1089,6 +1089,55 @@ fn records_without_timestamps_still_parse() {
     assert_eq!(loaded.items[0], Item::user("first"));
 }
 
+#[test]
+fn set_title_on_unmaterialized_writer_adopts_existing_log_and_keeps_snapshot() {
+    let workspace = temp_workspace("adopt-before-title");
+    let store = SessionStore::new(&workspace).unwrap();
+    let initial = store_snapshot("first");
+    let mut writer = store.create("s", &initial).unwrap();
+    store.append_checkpoint(&mut writer, 1, &initial).unwrap();
+    drop(writer);
+
+    // Reopen via create() which returns a lazy writer (log == None, state == None)
+    // while an existing valid session.jsonl is already on disk.
+    let mut lazy = store.create("s", &store_snapshot("unused")).unwrap();
+    store.set_title(&mut lazy, "Renamed").unwrap();
+
+    let mut second = initial.clone();
+    second.run_sequence = 2;
+    second.items.push(Item::user("second"));
+    store.append_checkpoint(&mut lazy, 2, &second).unwrap();
+    drop(lazy);
+
+    let (_, loaded) = store.load("s").unwrap();
+    assert_eq!(store.title_of("s").as_deref(), Some("Renamed"));
+    assert_eq!(loaded.items.len(), 2);
+    assert_eq!(loaded.items[0], Item::user("first"));
+    assert_eq!(loaded.items[1], Item::user("second"));
+}
+
+#[test]
+fn append_checkpoint_on_unmaterialized_writer_preserves_existing_title() {
+    let workspace = temp_workspace("adopt-before-checkpoint");
+    let store = SessionStore::new(&workspace).unwrap();
+    let initial = store_snapshot("first");
+    let mut writer = store.create("s", &initial).unwrap();
+    store.set_title(&mut writer, "Keep Me").unwrap();
+    store.append_checkpoint(&mut writer, 1, &initial).unwrap();
+    drop(writer);
+
+    let mut lazy = store.create("s", &store_snapshot("unused")).unwrap();
+    let mut next = initial.clone();
+    next.run_sequence = 2;
+    next.items.push(Item::user("second"));
+    store.append_checkpoint(&mut lazy, 2, &next).unwrap();
+    drop(lazy);
+
+    assert_eq!(store.title_of("s").as_deref(), Some("Keep Me"));
+    let (_, loaded) = store.load("s").unwrap();
+    assert_eq!(loaded.items.len(), 2);
+}
+
 // --- helpers --------------------------------------------------------------
 
 fn store_snapshot(user_text: &str) -> SessionSnapshot {

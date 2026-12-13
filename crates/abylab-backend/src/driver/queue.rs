@@ -73,6 +73,14 @@ pub(super) struct QueueContext<'a> {
 
 impl QueueContext<'_> {
     pub(super) async fn apply(&self, cmd: Cmd) -> Option<Cmd> {
+        if !matches!(
+            cmd,
+            Cmd::QueueForSession { .. }
+                | Cmd::QueuePartsForSession { .. }
+                | Cmd::UpdateQueue { .. }
+        ) {
+            return Some(cmd);
+        }
         match self.inbox.apply(cmd).await {
             Ok(cmd) => cmd,
             Err(error) => {

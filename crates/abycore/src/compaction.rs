@@ -471,13 +471,17 @@ fn prune_output(item: &Item, max_bytes: usize) -> Item {
     while !output.is_char_boundary(end) {
         end -= 1;
     }
+    let pruned = format!(
+        "{}\n[tool output pruned for context: kept {end} of {} bytes]",
+        &output[..end],
+        output.len()
+    );
+    if pruned.len() >= output.len() {
+        return item.clone();
+    }
     Item::FunctionCallOutput {
         call_id: call_id.clone(),
-        output: format!(
-            "{}\n[tool output pruned for context: kept {end} of {} bytes]",
-            &output[..end],
-            output.len()
-        ),
+        output: pruned,
         is_error: *is_error,
         meta: meta.clone(),
     }

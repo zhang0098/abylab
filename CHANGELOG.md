@@ -10,6 +10,13 @@
 
 ## [Unreleased]
 
+## [0.1.31] - 2026-12-13
+
+- **核心与持久化修复（abycore）**：修复无进展超时每次唤醒重置导致挂起最多 2 倍窗口、相对路径 `bash_log_dir` 静默失效、只读文件工具超时/取消误判为 `Uncertain` 中断整轮、`SessionWriter::rewrite` 过晚采纳既有日志导致快照丢失等问题；补齐压缩请求 `ModelRequest` 持久化屏障、Fork 子 agent 历史刷新、旧快照幂等重放、嵌套 YAML 技能头解析、前台子 agent 归档竞态与已归档记录上界控制。
+- **后端驱动与队列修复（abylab-backend）**：修复二次压缩溢出恢复短路到旧摘要、退出信号排在延迟命令之后可能死锁、`/delete` 打开替换会话失败时残留已删会话绑定与空会话毒化、空闲期陈旧 `Esc` 立即暂停新 `/goal`、`/login` 失败覆写活密钥、`DeliverQueued` 失败卡死 `in_flight`、回合中 Steer 大图触发 4 MiB 上限以及软链工作区队列路径不一致等问题。
+- **终端界面与卸载修复（abylab-tui）**：修复队列快照同步与 `/clear` 导致的对话气泡索引错位、排队编辑态下 `Ctrl+Enter` 重复发送与 `Ctrl+D` 未解除误删、流式 Bash 参数解析遇到连续中文截断、`@packages/@scope/` 路径被错误拆分、`/login <apikey>` 明文进入输入历史、模态框点击/粘贴穿透、Markdown 代码块 Tab 缩进消失与表格边框误判、CSI-u/Kitty 大写修饰快捷键失效以及 `--uninstall` 误删 Homebrew/Linuxbrew/NixOS 软链与遗漏多跳软链的问题。
+- **安装脚本修复（`install.sh`）**：自定义 `ABYLAB_REPO` 时不再默认走官方镜像、拒绝把中断残缺包当成下载成功、不可写 `$BIN_DIR` 前置报错不再引用退出即删的临时路径，并修复 `fish_syntax`、`--no-path`、`ABYLAB_MIRROR` 尾斜杠和无 `HOME` 环境变量下 `--help` 失败的问题。
+
 ## [0.1.30] - 2026-12-13
 
 - `/model` 和 `/effort` 现在聊过之后也能就地切换：会话历史、子 agent 谱系与文件
@@ -589,7 +596,8 @@
 卡片、markdown、主题包、`@` 文件提及、图片缩略图），一条命令的安装脚本和
 release 流水线。
 
-[Unreleased]: https://github.com/zhang0098/abylab/compare/v0.1.30...HEAD
+[Unreleased]: https://github.com/zhang0098/abylab/compare/v0.1.31...HEAD
+[0.1.31]: https://github.com/zhang0098/abylab/compare/v0.1.30...v0.1.31
 [0.1.30]: https://github.com/zhang0098/abylab/compare/v0.1.29...v0.1.30
 [0.1.29]: https://github.com/zhang0098/abylab/compare/v0.1.28...v0.1.29
 [0.1.28]: https://github.com/zhang0098/abylab/compare/v0.1.27...v0.1.28

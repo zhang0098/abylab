@@ -699,6 +699,7 @@ pub fn drive(scenario: Scenario) -> Run {
                 });
             }
             Step::Interrupted { text, marker } => {
+                turns += 1;
                 handle.send(Cmd::Prompt { text: text.clone() });
                 // `file:<name>` waits for a workspace side effect instead of an
                 // event: a tool that has already written something is

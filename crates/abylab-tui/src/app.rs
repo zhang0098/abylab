@@ -821,6 +821,32 @@ enum SessionSwitch {
     Delete,
 }
 
+/// Write `content` to `path` via a unique same-directory temp file and atomic
+/// rename so concurrent sessions or crashes cannot leave truncated JSON behind.
+fn atomic_write_text(path: &std::path::Path, content: &str) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let Some(dir) = path.parent() else {
+        return;
+    };
+    if std::fs::create_dir_all(dir).is_err() {
+        return;
+    }
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("abylab");
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp = dir.join(format!(".{name}.tmp.{}.{seq}", std::process::id()));
+    if std::fs::write(&tmp, content).is_ok() {
+        if std::fs::rename(&tmp, path).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    } else {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
 fn ui_session(event: &crate::events::UiEvent) -> Option<&str> {
     event.session()
 }
@@ -2577,13 +2603,21 @@ impl App {
                     self.needs_redraw = true;
                     return;
                 }
+                if self.modal_open() || self.active_subagent.is_some() {
+                    return;
+                }
                 // The composer is multi-line (soft wrap, ctrl+j), so a paste
                 // keeps its line structure instead of being flattened to
                 // spaces. `insert_str` understands `\n`; normalize the stray
                 // CR-only endings some terminals (iTerm2 et al.) send.
                 let text = text.replace("\r\n", "\n").replace('\r', "\n");
+                if let Some(edit) = self.queue.edit.as_mut() {
+                    edit.delete_confirm = false;
+                }
                 self.input.insert_str(&text);
+                self.input_sel = None;
                 self.reconcile_attachments();
+                self.refresh_file_menu();
                 self.needs_redraw = true;
             }
             _ => {}
@@ -2676,6 +2710,9 @@ impl App {
                     });
                     self.input_selecting = true;
                     self.refresh_file_menu();
+                    return;
+                }
+                if self.modal_open() {
                     return;
                 }
                 let Some(p) = self.chat_hit(mouse.column, mouse.row) else {
@@ -2877,7 +2914,8 @@ impl App {
     /// checked ahead of the draft in `handle_key_inner`), so `ui::draw_input`
     /// asks this before painting the composer caret.
     pub(crate) fn modal_open(&self) -> bool {
-        self.todo_dialog.is_some()
+        self.confirm.is_some()
+            || self.todo_dialog.is_some()
             || self.view_overlay.is_some()
             || self.permission_ask.is_some()
             || self.user_question.is_some()
@@ -3261,10 +3299,7 @@ impl App {
             return;
         };
         root["workspaces"][&self.cfg.workspace] = entry;
-        if let Some(dir) = path.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        let _ = std::fs::write(&path, root.to_string());
+        atomic_write_text(&path, &root.to_string());
     }
 
     fn locale_settings_path(cfg: &RuntimeConfig) -> std::path::PathBuf {
@@ -3298,10 +3333,7 @@ impl App {
         let Ok(text) = serde_json::to_string_pretty(&settings) else {
             return;
         };
-        if let Some(dir) = path.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        let _ = std::fs::write(path, text);
+        atomic_write_text(&path, &text);
     }
 
     /// `/login <apikey>` — persist the key in the managed credential store
@@ -3708,6 +3740,9 @@ impl App {
             self.delete_queue_edit(ctl);
             return;
         }
+        if let Some(edit) = self.queue.edit.as_mut() {
+            edit.delete_confirm = false;
+        }
 
         let ctx = crate::input::KeyCtx {
             input_empty: self.input.is_empty(),
@@ -3913,27 +3948,7 @@ impl App {
             Action::Esc => self.handle_esc(ctl),
             Action::CtrlC => self.handle_ctrl_c(ctl),
             Action::Quit => self.handle_quit(),
-            Action::ClearScrollback => {
-                self.transcript.clear();
-                self.sel = None;
-                // The cleared timeline took every echo with it: client-owned
-                // cell indices now name nothing, and once new cells land they
-                // would name a stranger's cell. Drop them; the queue items
-                // themselves stay queued.
-                for prompt in &mut self.queue.rows {
-                    prompt.cells.clear();
-                }
-                for steer in self.queue.steering.values_mut() {
-                    steer.cells.clear();
-                }
-                self.prompt_jump_cell = None;
-                self.prompt_flash = None;
-                self.prompt_flash_lines = None;
-                self.transcript.push_notice(
-                    NoticeLevel::Info,
-                    self.locale.tr("scrollback cleared", "滚动区已清空").into(),
-                );
-            }
+            Action::ClearScrollback => self.clear_scrollback(),
             Action::ToggleTheme => {
                 self.theme = self.theme.toggled();
                 self.save_settings();
@@ -3963,6 +3978,13 @@ impl App {
                 });
             }
             Action::SendNow => {
+                // While editing a queued prompt, submission chords save the
+                // edited item in place rather than sending a duplicate prompt
+                // and stranding `self.queue.edit`.
+                if self.queue.edit.is_some() {
+                    self.save_queue_edit(ctl);
+                    return;
+                }
                 // Empty draft: the accelerated chord steers every queued
                 // follow-up into the running turn, in FIFO order (harness's
                 // empty-draft steer-all gesture). With a draft it resolves
@@ -4700,10 +4722,6 @@ impl App {
             return;
         };
         let prompt_id = edit.prompt_id;
-        if edit.delete_confirm {
-            self.delete_queue_edit(ctl);
-            return;
-        }
         let raw = self.input.buf().trim().to_string();
         if raw.is_empty() && self.pending_images.is_empty() {
             self.show_tip(self.locale.tr(
@@ -4840,13 +4858,22 @@ impl App {
     /// bookkeeping — the queue, the pending steers, the `↥` jump — are remapped
     /// in the same step. The line selection is dropped: its anchors moved.
     fn withdraw_prompt_echo(&mut self, cells: &[usize]) {
+        let _ = self.withdraw_prompt_echo_with_shift(cells);
+    }
+
+    fn withdraw_prompt_echo_with_shift(&mut self, cells: &[usize]) -> crate::transcript::CellShift {
         let shift = self.transcript.remove_cells(cells);
         self.remap_cell_indices(shift, None);
+        shift
     }
 
     /// Repaint a queue row's bubbles from its blocks, replacing the cells the
-    /// old wording owned. Returns the new cell indices.
-    fn repaint_cells(&mut self, blocks: &[StagedBlock], cells: &[usize]) -> Vec<usize> {
+    /// old wording owned. Returns the applied shift and new cell indices.
+    fn repaint_cells_with_shift(
+        &mut self,
+        blocks: &[StagedBlock],
+        cells: &[usize],
+    ) -> (crate::transcript::CellShift, Vec<usize>) {
         let echo_blocks: Vec<crate::transcript::EchoBlock<'_>> = blocks
             .iter()
             .map(|block| match block {
@@ -4863,7 +4890,7 @@ impl App {
             .prompt_echo_cells(&echo_blocks, crate::transcript::Delivery::Queued);
         let (shift, painted) = self.transcript.replace_cells(cells, echo);
         self.remap_cell_indices(shift, None);
-        painted
+        (shift, painted)
     }
 
     /// Repaint one queued prompt's echo after an edit.
@@ -5417,6 +5444,9 @@ impl App {
         if self.active_subagent.take().is_some() {
             self.scroll_up = 0;
             self.sel = None;
+            self.prompt_jump_cell = None;
+            self.prompt_flash = None;
+            self.prompt_flash_lines = None;
             self.needs_redraw = true;
             return;
         }
@@ -5471,7 +5501,8 @@ impl App {
                 // Esc clears the draft — inline [image n] chips live in it,
                 // so staged images go with it (reconcile below).
                 if !self.input.is_empty() {
-                    self.input.history.push(self.input.buf().clone());
+                    let draft = self.input.buf().clone();
+                    self.push_input_history(draft);
                     self.input.clear();
                     self.reconcile_attachments();
                     self.show_tip(
@@ -5496,7 +5527,8 @@ impl App {
             // Clearing the draft never counts as the first press of the
             // double-Ctrl+C quit chord.
             self.ctrl_c_armed = None;
-            self.input.history.push(self.input.buf().clone());
+            let draft = self.input.buf().clone();
+            self.push_input_history(draft);
             self.input.clear();
             self.reconcile_attachments();
             self.show_tip(
@@ -5631,14 +5663,7 @@ impl App {
                     arg: arg.to_string(),
                 });
             }
-            "clear" => {
-                self.transcript.clear();
-                self.sel = None;
-                self.transcript.push_notice(
-                    NoticeLevel::Info,
-                    self.locale.tr("scrollback cleared", "滚动区已清空").into(),
-                );
-            }
+            "clear" => self.clear_scrollback(),
             "quit" => self.quit = true,
             "theme" => self.apply_theme_arg(arg),
             "vim" => {
@@ -6148,7 +6173,7 @@ impl App {
                 self.send_agent_text(text, ctl);
                 return;
             }
-            self.input.history.push(text.clone());
+            self.push_input_history(text.clone());
             self.input.clear();
             self.run_slash(&name, &arg, ctl);
             return;
@@ -6255,6 +6280,41 @@ impl App {
         self.queued = self.queue.rows.len();
     }
 
+    /// Record a composer entry in history while redacting `/login <apikey>`
+    /// arguments so write-only secrets cannot be recalled onto the screen.
+    fn push_input_history(&mut self, text: String) {
+        let trimmed = text.trim_start();
+        if let Some(rest) = trimmed.strip_prefix("/login") {
+            if rest.chars().next().is_some_and(char::is_whitespace) && !rest.trim().is_empty() {
+                self.input.history.push("/login".to_string());
+                return;
+            }
+        }
+        self.input.history.push(text);
+    }
+
+    fn clear_scrollback(&mut self) {
+        self.transcript.clear();
+        self.sel = None;
+        // The cleared timeline took every echo with it: client-owned
+        // cell indices now name nothing, and once new cells land they
+        // would name a stranger's cell. Drop them; the queue items
+        // themselves stay queued.
+        for prompt in &mut self.queue.rows {
+            prompt.cells.clear();
+        }
+        for steer in self.queue.steering.values_mut() {
+            steer.cells.clear();
+        }
+        self.prompt_jump_cell = None;
+        self.prompt_flash = None;
+        self.prompt_flash_lines = None;
+        self.transcript.push_notice(
+            NoticeLevel::Info,
+            self.locale.tr("scrollback cleared", "滚动区已清空").into(),
+        );
+    }
+
     /// Fold the driver's queue into the view.
     ///
     /// The host owns the FIFO, so its snapshots are the truth: rows are shown in
@@ -6284,7 +6344,11 @@ impl App {
                         .expect("index came from a position search");
                     if !staged_matches_queue(&prompt.blocks, &row) {
                         prompt.blocks = queued_blocks(&row);
-                        let cells = self.repaint_cells(&prompt.blocks, &prompt.cells);
+                        let (shift, cells) =
+                            self.repaint_cells_with_shift(&prompt.blocks, &prompt.cells);
+                        for earlier in &mut next {
+                            crate::queue_view::remap_cells(&mut earlier.cells, &shift);
+                        }
                         prompt.cells = cells;
                         next.push_back(prompt);
                     } else {
@@ -6309,11 +6373,15 @@ impl App {
             }
         }
         // Whatever the host no longer lists is gone: its echo goes with it.
-        let kept = self.queue.rows.drain(..).collect::<Vec<_>>();
-        for prompt in kept {
-            self.withdraw_prompt_echo(&prompt.cells);
+        // Install `next` first so each withdrawal remaps `self.queue.rows`,
+        // and remap the remaining unwithdrawn items in `kept` on every shift.
+        let mut kept = std::mem::replace(&mut self.queue.rows, next);
+        while let Some(prompt) = kept.pop_front() {
+            let shift = self.withdraw_prompt_echo_with_shift(&prompt.cells);
+            for remaining in &mut kept {
+                crate::queue_view::remap_cells(&mut remaining.cells, &shift);
+            }
         }
-        self.queue.rows = next;
         self.queued = self.queue.rows.len();
     }
 
@@ -11952,6 +12020,145 @@ mod mode_tests {
                 action: crate::bus::QueueAction::EditParts { blocks, .. },
                 ..
             } if matches!(blocks.as_slice(), [crate::bus::PromptBlock::Text(text)] if text == "text only")
+        ));
+    }
+
+    #[test]
+    fn fold_queue_remaps_surviving_and_withdrawn_cells_accurately() {
+        let (mut app, _, _) = test_app();
+        let (ctl, _commands) = crate::controller::test_controller();
+        app.state = RunState::Running;
+        for text in ["first", "second", "third"] {
+            app.input.set(text.into());
+            app.submit(&ctl);
+        }
+        assert_eq!(app.queue.rows.len(), 3);
+        let third_id = app.queue.rows[2].id;
+        // Host snapshot drops both "first" and "second", keeping only "third".
+        app.fold_queue(vec![crate::bus::QueueRow {
+            item_id: third_id,
+            text: "third".into(),
+            parts: None,
+            steering: false,
+        }]);
+        assert_eq!(app.queue.rows.len(), 1);
+        assert_eq!(app.queue.rows[0].id, third_id);
+        let cells = &app.queue.rows[0].cells;
+        assert_eq!(cells.len(), 1);
+        let cell = &app.transcript.cells[cells[0]];
+        assert!(
+            matches!(&cell.kind, crate::transcript::CellKind::User { text, .. } if text == "third"),
+            "surviving queued row must point to 'third', got {:?}",
+            cell.kind
+        );
+        let user_texts: Vec<&str> = app
+            .transcript
+            .cells
+            .iter()
+            .filter_map(|c| match &c.kind {
+                crate::transcript::CellKind::User { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(user_texts, vec!["third"]);
+    }
+
+    #[test]
+    fn slash_clear_drops_stale_queue_cell_indices() {
+        let (mut app, _, _) = test_app();
+        let (ctl, _commands) = crate::controller::test_controller();
+        app.state = RunState::Running;
+        app.input.set("queued one".into());
+        app.submit(&ctl);
+        assert!(!app.queue.rows[0].cells.is_empty());
+        app.prompt_jump_cell = Some(0);
+
+        app.run_slash("clear", "", &ctl);
+        assert!(
+            app.queue.rows[0].cells.is_empty(),
+            "/clear must drop stale transcript cell indices on queued rows"
+        );
+        assert!(app.prompt_jump_cell.is_none());
+    }
+
+    #[test]
+    fn send_now_during_queue_edit_saves_in_place_without_duplicating() {
+        let (mut app, _, _) = test_app();
+        let (ctl, commands) = crate::controller::test_controller();
+        app.state = RunState::Running;
+        app.input.set("original".into());
+        app.submit(&ctl);
+        let _ = commands.try_recv().unwrap();
+        let id = app.queue.rows[0].id;
+        app.begin_queue_edit(&id.to_string(), &ctl);
+        app.input.set("edited text".into());
+
+        app.dispatch(crate::input::Action::SendNow, &ctl);
+        assert!(
+            app.queue.edit.is_none(),
+            "SendNow should exit queue edit mode"
+        );
+        assert_eq!(
+            app.queue.rows.len(),
+            1,
+            "SendNow must not add a duplicate queued row"
+        );
+        assert!(matches!(
+            commands.try_recv().unwrap(),
+            Cmd::UpdateQueue {
+                item_id,
+                action: crate::bus::QueueAction::Edit(ref text),
+                ..
+            } if item_id == id && text == "edited text"
+        ));
+    }
+
+    #[test]
+    fn login_key_is_redacted_in_composer_history() {
+        let (mut app, _, _) = test_app();
+        let (ctl, _commands) = crate::controller::test_controller();
+        app.input.set("/login sk-super-secret-value".into());
+        app.submit(&ctl);
+        assert!(
+            app.input
+                .history
+                .iter()
+                .all(|entry| !entry.contains("sk-super-secret-value")),
+            "plaintext API key must never be stored in composer history: {:?}",
+            app.input.history
+        );
+        assert_eq!(app.input.history.last().map(String::as_str), Some("/login"));
+    }
+
+    #[test]
+    fn queue_edit_ctrl_d_confirm_disarms_on_subsequent_edit_and_enter_saves() {
+        let (mut app, _, _) = test_app();
+        let (ctl, commands) = crate::controller::test_controller();
+        app.state = RunState::Running;
+        app.input.set("keep me".into());
+        app.submit(&ctl);
+        let _ = commands.try_recv().unwrap();
+        let id = app.queue.rows[0].id;
+        app.begin_queue_edit(&id.to_string(), &ctl);
+
+        // First Ctrl+D arms delete_confirm.
+        app.handle_key(
+            KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL),
+            &ctl,
+        );
+        assert!(app.queue.edit.as_ref().unwrap().delete_confirm);
+
+        // Typing disarms delete_confirm, and Enter saves rather than deleting.
+        app.handle_key(KeyEvent::new(KeyCode::Char('!'), KeyModifiers::NONE), &ctl);
+        assert!(!app.queue.edit.as_ref().unwrap().delete_confirm);
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &ctl);
+        assert_eq!(app.queue.rows.len(), 1);
+        assert!(matches!(
+            commands.try_recv().unwrap(),
+            Cmd::UpdateQueue {
+                action: crate::bus::QueueAction::Edit(_),
+                ..
+            }
         ));
     }
     #[test]

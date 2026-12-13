@@ -255,8 +255,10 @@ pub fn stored_key(home: &str, name: &str) -> Result<Option<String>, String> {
 pub fn delete_key(home: &str, name: &str) -> Result<bool, String> {
     let path = credentials_path(home);
     assert_owner_only(&path)?;
-    let Ok(text) = std::fs::read_to_string(&path) else {
-        return Ok(false); // absent document: nothing stored
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(format!("cannot read {}: {err}", path.display())),
     };
     let refs = parse_document(&text)?; // never rewrite a document this build cannot parse
     if refs.get(name).is_none() {
