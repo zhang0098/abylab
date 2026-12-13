@@ -777,3 +777,124 @@ async fn cancellation_during_callback_keeps_response_identity_and_unknown_usage(
     assert_eq!(snapshot.items.len(), 1);
     snapshot.validate().unwrap();
 }
+
+#[tokio::test]
+async fn set_model_mutates_in_place_withholds_foreign_signatures_and_resets_calibration() {
+    let server = Server::start(vec![
+        Reply::sse(response(
+            "r1",
+            vec![
+                reasoning("t1", "first thought"),
+                message("m1", "first reply"),
+            ],
+        )),
+        Reply::sse(response("r2", vec![message("m2", "second reply")])),
+        Reply::sse(response("r3", vec![message("m3", "third reply")])),
+    ])
+    .await;
+    let mut agent = agent(&server);
+    let original_id = agent.id().to_string();
+
+    agent
+        .run("hello", RunOptions::default(), ignore)
+        .await
+        .unwrap();
+    assert!(
+        agent
+            .context_estimate()
+            .unwrap()
+            .last_input_tokens
+            .is_some(),
+        "first turn calibrated the estimate"
+    );
+
+    // Blank model names fail atomically without touching state.
+    let err = agent.set_model("   ", ReasoningEffort::Low).unwrap_err();
+    assert_eq!(err.kind, ErrorKind::Configuration);
+    assert_eq!(agent.snapshot().model.model, "deepseek-flash");
+    assert_eq!(agent.snapshot().model.reasoning, ReasoningEffort::High);
+
+    // Changing only reasoning effort keeps the model's thinking signatures and calibration.
+    agent
+        .set_model("deepseek-flash", ReasoningEffort::Low)
+        .unwrap();
+    assert_eq!(agent.id(), original_id);
+    assert!(
+        agent
+            .context_estimate()
+            .unwrap()
+            .last_input_tokens
+            .is_some(),
+        "same-model effort change keeps calibration"
+    );
+    assert!(
+        matches!(
+            &agent.snapshot().items[1],
+            Item::Reasoning { signature: Some(sig), .. } if sig.value == "sig-t1"
+        ),
+        "same-model effort change preserves signatures"
+    );
+
+    // Switching models keeps history intact (signatures stay tagged with their
+    // model), resets calibration, and retains runtime identity.
+    agent
+        .set_model("deepseek-v4-pro", ReasoningEffort::Max)
+        .unwrap();
+    assert_eq!(agent.id(), original_id);
+    assert!(
+        agent
+            .context_estimate()
+            .unwrap()
+            .last_input_tokens
+            .is_none(),
+        "model switch restarts provider token calibration"
+    );
+    match &agent.snapshot().items[1] {
+        Item::Reasoning {
+            content, signature, ..
+        } => {
+            assert!(
+                signature
+                    .as_ref()
+                    .is_some_and(|sig| sig.value == "sig-t1" && sig.model == "deepseek-flash"),
+                "signature is kept, still tagged with the model that produced it"
+            );
+            assert_eq!(content.len(), 1, "thinking prose survives");
+        }
+        other => panic!("unexpected reasoning item: {other:?}"),
+    }
+
+    agent
+        .run("follow up", RunOptions::default(), ignore)
+        .await
+        .unwrap();
+    let second = &server.captured()[1].body;
+    assert_eq!(second["model"], json!("deepseek-v4-pro"));
+    assert_eq!(second["output_config"]["effort"], json!("max"));
+    assert_eq!(
+        second["messages"][1]["content"][0]["thinking"],
+        json!("first thought")
+    );
+    assert!(
+        second["messages"][1]["content"][0]
+            .get("signature")
+            .is_none(),
+        "foreign signature is never replayed"
+    );
+
+    // Switching back restores the original model's own signature.
+    agent
+        .set_model("deepseek-flash", ReasoningEffort::High)
+        .unwrap();
+    agent
+        .run("back again", RunOptions::default(), ignore)
+        .await
+        .unwrap();
+    let third = &server.captured()[2].body;
+    assert_eq!(third["model"], json!("deepseek-flash"));
+    assert_eq!(
+        third["messages"][1]["content"][0]["signature"],
+        json!("sig-t1"),
+        "switching back replays the model's own signature"
+    );
+}

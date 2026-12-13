@@ -11,6 +11,16 @@ uninstall) live in
 
 ## [Unreleased]
 
+- `/model` and `/effort` now switch mid-session in place: conversation history,
+  subagent lineage, and file read observations all survive. A changed model
+  never sees the previous model's thinking signatures (switching back replays
+  them again) and restarts token calibration; a switch whose session save fails
+  is rolled back and reported. Both commands used to work only in a session
+  with no history.
+- `/effort` offers `low` too (`/effort [off|low|high|max]`), rejects unknown
+  values instead of silently falling back to `high`, and waits for the driver's
+  confirmation instead of staging an unacked chip or reporting early.
+
 ## [0.1.29] - 2026-12-11
 
 - The caret is the terminal's hardware cursor throughout: a draft in the well

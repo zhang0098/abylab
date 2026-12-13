@@ -742,8 +742,13 @@ pub enum Cmd {
         text: String,
         parts: Option<Vec<PromptPart>>,
     },
-    /// Switch model/effort. Applied only while the session has no history;
-    /// otherwise the driver refuses with a `TuiOpFailed`.
+    /// Switch model/effort mid-session in place. The live agent keeps its
+    /// history, identity, inbox, tool observations and client; a changed model
+    /// never replays the previous model's thinking signatures (they stay in
+    /// history, tagged with their model) and resets token calibration. An
+    /// absent field keeps the live value; invalid effort or blank model names
+    /// are rejected with `TuiOpFailed`, as is a switch whose session save
+    /// fails (the live agent is rolled back).
     SetModel {
         model: Option<String>,
         effort: Option<String>,

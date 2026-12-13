@@ -123,6 +123,34 @@ impl Agent {
         self.client = client;
     }
 
+    /// Change the model and reasoning effort for subsequent requests without
+    /// rebuilding the agent, retaining runtime identity, inbox, tool
+    /// observations and client.
+    ///
+    /// History is left untouched: thinking signatures stay tagged with the
+    /// model that produced them and the request encoder only replays those
+    /// matching the selected model, so switching back restores them. When the
+    /// model changes, provider token calibration restarts from the next
+    /// request. The switch is reversible by calling this again with the
+    /// previous values.
+    pub fn set_model(
+        &mut self,
+        model: impl Into<String>,
+        reasoning: crate::ReasoningEffort,
+    ) -> Result<()> {
+        let next = ModelOptions {
+            model: model.into(),
+            reasoning,
+            ..self.state.model.clone()
+        };
+        next.validate()?;
+        if next.model != self.state.model.model {
+            self.calibration_start = records(&self.ledger).len();
+        }
+        self.state.model = next;
+        Ok(())
+    }
+
     /// Validate the whole batch before registration, leaving the agent unchanged on error.
     pub fn register_tools(&mut self, tools: impl IntoIterator<Item = Arc<dyn Tool>>) -> Result<()> {
         let mut pending = BTreeMap::new();

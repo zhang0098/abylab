@@ -725,3 +725,206 @@ fn delete_refuses_a_session_that_is_not_active() {
         "the refused delete left the active session alone"
     );
 }
+
+/// Mid-session `/model` and `/effort` mutate the live agent in place: history
+/// and file read observations (`LocalSession`) survive, the previous model's
+/// thinking signatures stay in the durable history but are withheld from the
+/// new model's requests, and switching still works after `/logout` clears the
+/// stored key.
+#[test]
+fn mid_session_model_and_effort_switch_preserves_observations_and_withholds_signatures() {
+    let server = MockServer::start(vec![
+        // Turn 1: read note.txt, then answer with signed thinking.
+        Reply::sse(single_call_reply(
+            "call-read",
+            "read",
+            r#"{"file_path":"note.txt"}"#,
+        )),
+        Reply::sse(common::thinking_text_body(
+            "m1",
+            "deep thought",
+            "sig-flash",
+            "read ok",
+        )),
+        // Turn 2 (after /model + /effort): edit note.txt directly — only succeeds
+        // if LocalSession survived the switch — then finish.
+        Reply::sse(single_call_reply(
+            "call-edit",
+            "edit",
+            r#"{"file_path":"note.txt","old_string":"before","new_string":"after"}"#,
+        )),
+        Reply::sse(text_body("m2", "edited")),
+    ]);
+    let live = Live::start_with_setup(&server, |workspace| {
+        std::fs::write(workspace.join("note.txt"), "before\n").unwrap();
+    });
+
+    live.prompt("read note.txt");
+
+    // Switch model + effort mid-session.
+    live.send(Cmd::SetModel {
+        model: Some("deepseek-v4-pro".into()),
+        effort: Some("max".into()),
+    });
+    live.done("model → deepseek-v4-pro · effort max");
+    let bound = live.wait(|e| matches!(e, Event::Ctl(CtlEvent::SessionBound { .. })));
+    assert!(matches!(
+        bound,
+        Event::Ctl(CtlEvent::SessionBound {
+            model: Some(ref m),
+            effort: Some(ref e),
+            ..
+        }) if m == "deepseek-v4-pro" && e == "max"
+    ));
+
+    // Durable snapshot reflects the switch and keeps the signature tagged with
+    // the model that produced it, so switching back can replay it.
+    let saved = live.snapshot();
+    assert_eq!(saved.model.model, "deepseek-v4-pro");
+    assert_eq!(saved.model.reasoning, abycore::ReasoningEffort::Max);
+    assert!(
+        saved.items.iter().any(|item| matches!(
+            item,
+            abycore::Item::Reasoning {
+                signature: Some(sig),
+                ..
+            } if sig.value == "sig-flash" && sig.model == "deepseek-flash"
+        )),
+        "thinking signature kept in history, tagged with its model"
+    );
+
+    // Turn 2 rides the new model & effort, replays history without the foreign
+    // signature, and edits note.txt without re-reading it.
+    live.prompt("edit note.txt");
+    assert_eq!(
+        std::fs::read_to_string(live.workspace.join("note.txt")).unwrap(),
+        "after\n",
+        "LocalSession read observation survived the mid-session model switch"
+    );
+    let bodies = server.bodies();
+    let third: serde_json::Value = serde_json::from_str(&bodies[2]).unwrap();
+    assert_eq!(third["model"], "deepseek-v4-pro");
+    assert_eq!(third["output_config"]["effort"], "max");
+    assert!(bodies[2].contains("deep thought"), "thinking prose kept");
+    assert!(
+        !bodies[2].contains("sig-flash"),
+        "foreign thinking signature withheld from the next request"
+    );
+
+    // Even after /logout clears api_key, an in-place /effort switch still works.
+    live.send(Cmd::SetApiKey { key: None });
+    live.done("api key cleared");
+    live.send(Cmd::SetModel {
+        model: None,
+        effort: Some("low".into()),
+    });
+    live.done("model → deepseek-v4-pro · effort low");
+    let after_logout = live.snapshot();
+    assert_eq!(after_logout.model.model, "deepseek-v4-pro");
+    assert_eq!(after_logout.model.reasoning, abycore::ReasoningEffort::Low);
+}
+
+/// Resuming a session saved on a different model/effort and then running
+/// `/effort low` alone keeps the resumed session's model instead of resetting
+/// to the driver's startup default; unknown effort spellings are rejected and
+/// re-bind the live values.
+#[test]
+fn effort_switch_in_resumed_session_keeps_the_resumed_model_and_rejects_bad_effort() {
+    let server = MockServer::start(vec![]);
+    let live = Live::start_with_setup(&server, |workspace| {
+        let store = SessionStore::new(workspace).unwrap();
+        let mut snapshot = SessionSnapshot::new(
+            "system",
+            abycore::ModelOptions {
+                model: "deepseek-v4-pro".into(),
+                reasoning: abycore::ReasoningEffort::Max,
+                ..abycore::ModelOptions::default()
+            },
+        );
+        snapshot.items.push(abycore::Item::user("earlier"));
+        snapshot.items.push(abycore::Item::Reasoning {
+            id: None,
+            content: vec![abycore::ContentPart::ReasoningText {
+                text: "pro thought".into(),
+            }],
+            signature: Some(abycore::ThinkingSignature {
+                model: "deepseek-v4-pro".into(),
+                value: "sig-pro".into(),
+            }),
+        });
+        snapshot.items.push(abycore::Item::Message {
+            id: None,
+            role: abycore::MessageRole::Assistant,
+            content: vec![abycore::ContentPart::OutputText {
+                text: "reply".into(),
+            }],
+            source: None,
+        });
+        let mut writer = store.create_new("resumed-pro", &snapshot).unwrap();
+        store.append_checkpoint(&mut writer, 0, &snapshot).unwrap();
+    });
+
+    // Driver booted with `deepseek-flash` / `off`, now resume `resumed-pro`.
+    live.send(Cmd::Resume {
+        session_id: "resumed-pro".into(),
+    });
+    let resumed = live.wait(|e| {
+        matches!(e, Event::Ctl(CtlEvent::SessionBound { session_id, .. }) if session_id == "resumed-pro")
+    });
+    assert!(matches!(
+        resumed,
+        Event::Ctl(CtlEvent::SessionBound {
+            model: Some(ref m),
+            effort: Some(ref e),
+            ..
+        }) if m == "deepseek-v4-pro" && e == "max"
+    ));
+
+    // Changing only effort must keep `deepseek-v4-pro` and its thinking signature.
+    live.send(Cmd::SetModel {
+        model: None,
+        effort: Some("low".into()),
+    });
+    live.done("model → deepseek-v4-pro · effort low");
+    let bound = live.wait(|e| matches!(e, Event::Ctl(CtlEvent::SessionBound { .. })));
+    assert!(matches!(
+        bound,
+        Event::Ctl(CtlEvent::SessionBound {
+            model: Some(ref m),
+            effort: Some(ref e),
+            ..
+        }) if m == "deepseek-v4-pro" && e == "low"
+    ));
+    let saved = SessionStore::new(&live.workspace)
+        .unwrap()
+        .load("resumed-pro")
+        .unwrap()
+        .1;
+    assert_eq!(saved.model.model, "deepseek-v4-pro");
+    assert_eq!(saved.model.reasoning, abycore::ReasoningEffort::Low);
+    assert!(
+        matches!(
+            &saved.items[1],
+            abycore::Item::Reasoning { signature: Some(sig), .. } if sig.value == "sig-pro"
+        ),
+        "effort-only switch did not overwrite model or drop same-model signature"
+    );
+
+    // Unknown effort spelling fails and re-asserts the live binding.
+    live.send(Cmd::SetModel {
+        model: None,
+        effort: Some("medium".into()),
+    });
+    live.wait(|e| {
+        matches!(e, Event::Ctl(CtlEvent::TuiOpFailed(msg)) if msg.contains("unknown reasoning effort"))
+    });
+    let rebound = live.wait(|e| matches!(e, Event::Ctl(CtlEvent::SessionBound { .. })));
+    assert!(matches!(
+        rebound,
+        Event::Ctl(CtlEvent::SessionBound {
+            model: Some(ref m),
+            effort: Some(ref e),
+            ..
+        }) if m == "deepseek-v4-pro" && e == "low"
+    ));
+}
