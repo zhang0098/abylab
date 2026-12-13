@@ -11,6 +11,8 @@ uninstall) live in
 
 ## [Unreleased]
 
+## [0.1.32] - 2026-12-13
+
 - Text-only requests get the 4 MiB local cap back. 0.1.31 raised it to 48 MiB for every request so images steered mid-turn would fit, which meant oversize text history no longer triggered overflow compaction and failed at the provider instead. The ceiling is now chosen per step by whether the request actually carries an image (new `RunOptions::max_image_input_bytes` in abycore).
 - Fixed Bash output rendering looping forever (and pinning a worker thread) under a very small output budget.
 - Quitting no longer drops a message you just queued, edited or removed: shutdown still preempts other commands, but queue edits are persisted first.
@@ -796,7 +798,8 @@ First release: the abycore agent SDK, the abylab-backend driver and the
 abylab-tui canvas (composer card, markdown, palettes, `@` file mentions, image
 thumbnails), plus the one-line installer and the release pipeline.
 
-[Unreleased]: https://github.com/zhang0098/abylab/compare/v0.1.31...HEAD
+[Unreleased]: https://github.com/zhang0098/abylab/compare/v0.1.32...HEAD
+[0.1.32]: https://github.com/zhang0098/abylab/compare/v0.1.31...v0.1.32
 [0.1.31]: https://github.com/zhang0098/abylab/compare/v0.1.30...v0.1.31
 [0.1.30]: https://github.com/zhang0098/abylab/compare/v0.1.29...v0.1.30
 [0.1.29]: https://github.com/zhang0098/abylab/compare/v0.1.28...v0.1.29

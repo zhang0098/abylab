@@ -10,6 +10,8 @@
 
 ## [Unreleased]
 
+## [0.1.32] - 2026-12-13
+
 - 纯文本请求恢复 4 MiB 本地上限：0.1.31 为了容纳回合中 Steer 进来的图片，把上限一律放宽到 48 MiB，导致超长纯文本历史不再触发溢出压缩、直接发给服务商失败。现在每一步按请求里是否真的带图来选上限（abycore 新增 `RunOptions::max_image_input_bytes`）。
 - 修复 Bash 输出在很小的输出预算下渲染时可能死循环、卡住工作线程的问题。
 - 退出时不再丢掉刚入队、编辑或删除的排队消息：关闭抢占其它命令，但排队改动仍会先落盘。
@@ -602,7 +604,8 @@
 卡片、markdown、主题包、`@` 文件提及、图片缩略图），一条命令的安装脚本和
 release 流水线。
 
-[Unreleased]: https://github.com/zhang0098/abylab/compare/v0.1.31...HEAD
+[Unreleased]: https://github.com/zhang0098/abylab/compare/v0.1.32...HEAD
+[0.1.32]: https://github.com/zhang0098/abylab/compare/v0.1.31...v0.1.32
 [0.1.31]: https://github.com/zhang0098/abylab/compare/v0.1.30...v0.1.31
 [0.1.30]: https://github.com/zhang0098/abylab/compare/v0.1.29...v0.1.30
 [0.1.29]: https://github.com/zhang0098/abylab/compare/v0.1.28...v0.1.29
