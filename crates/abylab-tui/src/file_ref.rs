@@ -95,12 +95,11 @@ pub fn active_at_token(line: &str, cursor_col: usize) -> Option<AtToken> {
                         quoted,
                     });
                 }
-                // A quoted token owns everything up to its end; `@` inside
-                // it is path text, not a new mention.
-                if quoted {
-                    i = end.max(i + 1);
-                    continue;
-                }
+                // A matched `@` token owns everything up to its end; `@` inside
+                // it (quoted or unquoted, e.g. `@packages/@scope/`) is path text,
+                // not a new mention.
+                i = end.max(i + 1);
+                continue;
             }
         }
         i += 1;
@@ -455,6 +454,7 @@ impl FileMenu {
         let mut cwd = if nav.is_empty() {
             if let Some((parent, prev_last)) = self.followed.take() {
                 if last_seg.starts_with(&prev_last) && last_seg != prev_last {
+                    self.followed = Some((parent.clone(), last_seg.to_string()));
                     parent
                 } else {
                     self.base.clone()

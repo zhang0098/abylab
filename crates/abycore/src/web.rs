@@ -218,6 +218,7 @@ impl Tool for WebSearchTool {
                 .max_output_bytes
                 .min(self.config.max_output_bytes)
                 .saturating_sub(12);
+            let had_sources = !result.sources.is_empty();
             loop {
                 let content = format_search(&result);
                 if content.len() <= limit {
@@ -227,7 +228,7 @@ impl Tool for WebSearchTool {
                     return Ok(output);
                 }
                 result.truncated = true;
-                if result.sources.pop().is_none() {
+                if result.sources.pop().is_none() || (had_sources && result.sources.is_empty()) {
                     return Err(ToolError::Failed(
                         "tool output budget is too small for search results".into(),
                     ));

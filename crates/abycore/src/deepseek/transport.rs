@@ -97,11 +97,12 @@ impl Transport {
         data: Vec<u8>,
         media_type: &str,
         context: &RequestContext,
+        purpose: RequestPurpose,
     ) -> Result<Value> {
         let mut context = context.clone();
         context.resource = Some("file_upload".into());
         context.model_context = None;
-        let index = context.reserve(RequestPurpose::Conversation, 1, Some(data.len()))?;
+        let index = context.reserve(purpose, 1, Some(data.len()))?;
         if let Err(error) = context.before_dispatch().await {
             context.record(index, None, "not_dispatched", None);
             return Err(error);
@@ -182,13 +183,21 @@ impl Transport {
                 format!("models request rejected ({})", response.status().as_u16()),
             ));
         }
-        let bytes = tokio::time::timeout(self.config.first_byte_timeout, response.bytes())
-            .await
-            .map_err(|_| Error::new(ErrorKind::Timeout, "models response timed out"))?
-            .map_err(|_| Error::new(ErrorKind::Transport, "models response failed"))?;
-        if bytes.len() > self.config.max_response_bytes {
-            return Err(Error::protocol("models response exceeds the size cap"));
-        }
+        let mut stream = response.bytes_stream();
+        let mut bytes = Vec::new();
+        tokio::time::timeout(self.config.first_byte_timeout, async {
+            while let Some(chunk) = stream.next().await {
+                let chunk = chunk
+                    .map_err(|_| Error::new(ErrorKind::Transport, "models response failed"))?;
+                if chunk.len() > self.config.max_response_bytes.saturating_sub(bytes.len()) {
+                    return Err(Error::protocol("models response exceeds the size cap"));
+                }
+                bytes.extend_from_slice(&chunk);
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|_| Error::new(ErrorKind::Timeout, "models response timed out"))??;
         let wire: Value =
             serde_json::from_slice(&bytes).map_err(|_| Error::protocol("invalid models JSON"))?;
         let data = wire

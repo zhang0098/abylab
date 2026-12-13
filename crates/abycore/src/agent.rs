@@ -268,29 +268,30 @@ impl Agent {
 
     fn receive_messages(&mut self) -> Result<bool> {
         let messages = self.inbox.drain();
-        let mut received = false;
-        let mut conflict = false;
+        let mut accepted: Vec<Item> = Vec::new();
         for message in messages {
             if let Some(id) = message.id()
-                && let Some(existing) = self.state.items.iter().find(|item| item.id() == Some(id))
+                && let Some(existing) = self
+                    .state
+                    .items
+                    .iter()
+                    .chain(accepted.iter())
+                    .find(|item| item.id() == Some(id))
             {
-                if existing != &message {
-                    conflict = true;
-                    continue;
+                if !same_idempotent_message(existing, &message) {
+                    return Err(Error::new(
+                        ErrorKind::Session,
+                        "input id was reused with different content",
+                    ));
                 }
                 continue;
             }
-            self.state.items.push(message);
-            received = true;
+            accepted.push(message);
         }
+        let received = !accepted.is_empty();
         if received {
+            self.state.items.extend(accepted);
             self.state.needs_response = true;
-        }
-        if conflict {
-            return Err(Error::new(
-                ErrorKind::Session,
-                "input id was reused with different content",
-            ));
         }
         Ok(received)
     }
@@ -854,9 +855,10 @@ impl Agent {
             request.options.max_tokens = max_tokens;
         }
         let record_start = records(&self.ledger).len();
+        let model_context = self.dispatch_context(context, CheckpointKind::ModelRequest);
         let mut stream = self
             .client
-            .stream_with_purpose(request, context.clone(), RequestPurpose::Compaction)
+            .stream_with_purpose(request, model_context, RequestPurpose::Compaction)
             .await?;
         let mut final_response = None;
         while let Some(event) = stream.next().await {
@@ -1117,10 +1119,12 @@ impl Agent {
             .ok_or_else(|| Error::new(ErrorKind::Session, "run sequence exhausted"))?;
         let run = self.state.run_sequence;
         let record_start = records(&self.ledger).len();
+        let mut run_started = false;
         let result: Result<RunOutcome> = async {
             self.checkpoint(CheckpointKind::RunStarted, &context)
                 .await?;
             emit(on_event, AgentEvent::RunStarted { run }, &context).await?;
+            run_started = true;
             emit(
                 on_event,
                 AgentEvent::PlanChanged {
@@ -1157,7 +1161,7 @@ impl Agent {
         };
         // Best-effort terminal notification even when the run token is cancelled.
         // A failed handler or dropped run future cannot guarantee delivery.
-        if !matches!(&result, Err(error) if error.kind == ErrorKind::EventHandler) {
+        if run_started && !matches!(&result, Err(error) if error.kind == ErrorKind::EventHandler) {
             let delivered = tokio::time::timeout(
                 Duration::from_secs(1),
                 on_event(AgentEvent::RunFinished { run, reason }),
@@ -1184,11 +1188,6 @@ impl Agent {
         Fut: Future<Output = Result<()>>,
     {
         let mut tool_calls = 0usize;
-        // Forks share only turns completed before this invocation, never an open tool batch.
-        let parent = self
-            .subagent_manager
-            .is_some()
-            .then(|| Arc::new(self.subagent_parent()));
         loop {
             context.check()?;
             if self.receive_messages()? {
@@ -1196,6 +1195,12 @@ impl Agent {
                     .await?;
             }
             self.apply_view_policy(on_event, context).await?;
+            // Refresh the fork snapshot after view policy so forked subagents
+            // inherit pruned/compacted completed turns instead of stale history.
+            let parent = self
+                .subagent_manager
+                .is_some()
+                .then(|| Arc::new(self.subagent_parent()));
             let request = self.build_request(self.request_view());
             let bytes = serde_json::to_vec(&request.body(true)?)
                 .map_err(|_| Error::protocol("cannot encode request"))?;
@@ -1354,7 +1359,7 @@ impl Agent {
                     context,
                 )
                 .await?;
-                if matches!(call.name.as_str(), "create_goal" | "update_goal") {
+                if !output.is_error && matches!(call.name.as_str(), "create_goal" | "update_goal") {
                     emit(
                         on_event,
                         AgentEvent::GoalChanged {
@@ -1376,16 +1381,11 @@ impl Agent {
                     )
                     .await?;
                 }
-                // Advisory loop guard (see `AgentHooks::tool_reminder`): the
-                // text is queued, not emitted, so it reaches the model with the
-                // next request after this result — never before it, and never
-                // in place of the result.
-                if let Some(hooks) = &self.hooks {
-                    let reminder = context.wait(hooks.tool_reminder(&call, &output)).await??;
-                    if let Some(text) = reminder {
-                        self.inbox.send(text)?;
-                    }
-                }
+                let reminder = if let Some(hooks) = &self.hooks {
+                    context.wait(hooks.tool_reminder(&call, &output)).await??
+                } else {
+                    None
+                };
                 emit(
                     on_event,
                     AgentEvent::ToolFinished {
@@ -1395,6 +1395,15 @@ impl Agent {
                     context,
                 )
                 .await?;
+                // Advisory loop guard (see `AgentHooks::tool_reminder`): queued
+                // after ToolFinished, and dropped gracefully if the shared inbox
+                // is already full so an advisory reminder never aborts the turn.
+                if let Some(text) = reminder
+                    && let Err(error) = self.inbox.send(text)
+                    && error.kind != ErrorKind::BudgetExceeded
+                {
+                    return Err(error);
+                }
             }
         }
     }
@@ -1464,7 +1473,10 @@ impl Agent {
                     Err(error)
                         if matches!(
                             error.kind,
-                            ErrorKind::Cancelled | ErrorKind::Timeout | ErrorKind::BudgetExceeded
+                            ErrorKind::Cancelled
+                                | ErrorKind::Timeout
+                                | ErrorKind::BudgetExceeded
+                                | ErrorKind::Session
                         ) =>
                     {
                         return Err(error);
@@ -1498,6 +1510,40 @@ where
         .wait(handler(event))
         .await?
         .map_err(|_| Error::new(ErrorKind::EventHandler, "event handler failed"))
+}
+
+/// Compare two identified messages for idempotent replay, treating omitted
+/// `source: None` on restored legacy snapshots as equivalent to `Some(User)`.
+fn same_idempotent_message(existing: &Item, incoming: &Item) -> bool {
+    if existing == incoming {
+        return true;
+    }
+    match (existing, incoming) {
+        (
+            Item::Message {
+                role: r1,
+                id: id1,
+                source: s1,
+                content: c1,
+            },
+            Item::Message {
+                role: r2,
+                id: id2,
+                source: s2,
+                content: c2,
+            },
+        ) => {
+            r1 == r2
+                && id1 == id2
+                && c1 == c2
+                && matches!(
+                    (s1, s2),
+                    (None, Some(crate::MessageSource::User))
+                        | (Some(crate::MessageSource::User), None)
+                )
+        }
+        _ => false,
+    }
 }
 
 /// One tool call's budget: what the tool declares for these arguments, else the

@@ -1,6 +1,6 @@
 //! Credential-scoped image references. Durable history always retains the original image.
 use super::transport::Transport;
-use crate::{Error, ErrorKind, Result, context::RequestContext};
+use crate::{Error, ErrorKind, RequestPurpose, Result, context::RequestContext};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -20,8 +20,9 @@ struct CachedFile {
 pub(super) struct FileStore(Mutex<BTreeMap<String, CachedFile>>);
 
 impl FileStore {
-    pub async fn clear(&self) {
-        self.0.lock().await.clear();
+    pub async fn clear(&self, context: &RequestContext) -> Result<()> {
+        context.wait(self.0.lock()).await?.clear();
+        Ok(())
     }
 
     pub async fn prepare(
@@ -29,6 +30,7 @@ impl FileStore {
         transport: &Transport,
         body: &Value,
         context: &RequestContext,
+        purpose: RequestPurpose,
     ) -> Result<Value> {
         let mut images = Vec::new();
         for (message, value) in body["messages"]
@@ -114,7 +116,9 @@ impl FileStore {
                 context.check()?;
                 let hash = format!("{mime}:{:x}", Sha256::digest(&bytes));
                 if !cache.contains_key(&hash) {
-                    let value = transport.upload_image(bytes, mime, context).await?;
+                    let value = transport
+                        .upload_image(bytes, mime, context, purpose)
+                        .await?;
                     let id = value["id"]
                         .as_str()
                         .filter(|id| !id.is_empty())

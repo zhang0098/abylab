@@ -157,6 +157,7 @@ impl DeepSeekClient {
                     .is_some_and(|s| s.trim().eq_ignore_ascii_case("text/event-stream"))
             })
         {
+            context.record(index, None, "Protocol", None);
             return Err(Error::protocol("stream response is not text/event-stream"));
         }
         let client = self.clone();
@@ -165,19 +166,56 @@ impl DeepSeekClient {
             let mut parser = sse::Parser::new(client.transport.config().max_event_bytes);
             let mut assembler = assembler::Assembler::new(request.options.model.clone());
             let mut size = 0usize;
+            let mut seen_response_id: Option<String> = None;
+            let record_err = |err: Error, seen: &Option<String>| {
+                context.record(index, seen.clone(), format!("{:?}", err.kind), None);
+                err
+            };
             loop {
-                let chunk = context.timed(client.transport.config().stream_idle_timeout, chunks.next()).await?
-                    .ok_or_else(|| Error::new(ErrorKind::StreamClosed, "SSE ended without a terminal response event"))?
-                    .map_err(|_| Error::new(ErrorKind::Transport, "response stream interrupted"))?;
-                size = size.checked_add(chunk.len()).ok_or_else(|| Error::protocol("stream size overflow"))?;
-                if size > client.transport.config().max_response_bytes { Err(Error::protocol("stream size limit exceeded"))?; }
+                let chunk = context
+                    .timed(client.transport.config().stream_idle_timeout, chunks.next())
+                    .await
+                    .map_err(|e| record_err(e, &seen_response_id))?
+                    .ok_or_else(|| {
+                        record_err(
+                            Error::new(
+                                ErrorKind::StreamClosed,
+                                "SSE ended without a terminal response event",
+                            ),
+                            &seen_response_id,
+                        )
+                    })?
+                    .map_err(|_| {
+                        record_err(
+                            Error::new(ErrorKind::Transport, "response stream interrupted"),
+                            &seen_response_id,
+                        )
+                    })?;
+                size = size.checked_add(chunk.len()).ok_or_else(|| {
+                    record_err(Error::protocol("stream size overflow"), &seen_response_id)
+                })?;
+                if size > client.transport.config().max_response_bytes {
+                    Err(record_err(
+                        Error::protocol("stream size limit exceeded"),
+                        &seen_response_id,
+                    ))?;
+                }
                 // Bytes on the wire are progress: a long response is a working
                 // run, not a stalled one.
                 context.touch();
-                for frame in parser.feed(&chunk)? {
-                    context.check()?;
-                    if let Some(mut event) = assembler.accept(frame)? {
+                let frames = parser
+                    .feed(&chunk)
+                    .map_err(|e| record_err(e, &seen_response_id))?;
+                for frame in frames {
+                    context
+                        .check()
+                        .map_err(|e| record_err(e, &seen_response_id))?;
+                    if let Some(mut event) = assembler
+                        .accept(frame)
+                        .map_err(|e| record_err(e, &seen_response_id))?
+                    {
                         if let StreamEvent::Started { response_id, .. } = &event {
+                            seen_response_id = Some(response_id.clone());
                             context.record(index, Some(response_id.clone()), "in_progress", None);
                         }
                         let terminal = if let StreamEvent::Finished { response, .. } = &mut event {
@@ -200,14 +238,17 @@ impl DeepSeekClient {
         context: &RequestContext,
         purpose: RequestPurpose,
     ) -> Result<(reqwest::Response, usize)> {
-        let prepared = self.files.prepare(&self.transport, body, context).await?;
+        let prepared = self
+            .files
+            .prepare(&self.transport, body, context, purpose)
+            .await?;
         match self
             .transport
             .send("messages", &prepared, context, purpose)
             .await
         {
             Err(error) if error.kind == ErrorKind::FileUnavailable && prepared != *body => {
-                self.files.clear().await;
+                self.files.clear(context).await?;
                 let inline = files::FileStore::inline(&self.transport, body)?;
                 self.transport
                     .send("messages", &inline, context, purpose)

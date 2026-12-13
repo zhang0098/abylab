@@ -196,6 +196,12 @@ impl LocalTools {
                 "local tool root must be an accessible existing directory",
             )
         })?;
+        if !config.root.is_dir() {
+            return Err(Error::new(
+                ErrorKind::Configuration,
+                "local tool root must be an accessible existing directory",
+            ));
+        }
         #[cfg(unix)]
         let capability_root = PathBuf::from("/");
         #[cfg(not(unix))]
@@ -220,6 +226,7 @@ impl LocalTools {
         let mut writable_roots = vec![];
         for candidate in [PathBuf::from("/tmp"), std::env::temp_dir()] {
             if let Ok(root) = std::fs::canonicalize(candidate)
+                && root.is_dir()
                 && !writable_roots.contains(&root)
             {
                 writable_roots.push(root);

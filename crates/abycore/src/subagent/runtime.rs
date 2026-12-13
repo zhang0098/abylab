@@ -143,9 +143,12 @@ pub(super) fn launch(
             let execution = async {
                 if agent.snapshot().needs_response {
                     if let Some(message) = input.take() {
-                        agent.inbox.send(message)?;
+                        agent
+                            .continue_run_with_input(message, options.clone(), &mut observe)
+                            .await
+                    } else {
+                        agent.continue_run(options.clone(), &mut observe).await
                     }
-                    agent.continue_run(options.clone(), &mut observe).await
                 } else {
                     let message = input
                         .take()

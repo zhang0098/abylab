@@ -197,13 +197,23 @@ impl Window {
         // it. An empty file (total below the requested offset) keeps the
         // plain EOF footer below.
         if end < self.offset && self.total >= self.offset {
-            let next = self.offset.saturating_add(1);
+            if self.offset < self.total {
+                let next = self.offset.saturating_add(1);
+                return if compact {
+                    format!("\n[offset={next}]")
+                } else {
+                    format!(
+                        "\n(No line from offset {} fits this read; use offset={next} to continue.)",
+                        self.offset
+                    )
+                };
+            }
             return if compact {
-                format!("\n[offset={next}]")
+                format!("\n[EOF; {} lines]", self.total)
             } else {
                 format!(
-                    "\n(No line from offset {} fits this read; use offset={next} to continue.)",
-                    self.offset
+                    "\n(No line from offset {} fits this read; end of file, {} lines total.)",
+                    self.offset, self.total
                 )
             };
         }

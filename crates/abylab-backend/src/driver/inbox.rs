@@ -304,7 +304,12 @@ impl HostInbox {
                 let existing =
                     item_id.and_then(|id| state.rows.iter().position(|row| row.item_id == id));
                 let index = match existing {
-                    Some(index) => index,
+                    Some(index) => {
+                        if steering && state.rows[index].in_flight {
+                            return Ok(None);
+                        }
+                        index
+                    }
                     None => {
                         if parts.as_ref().map_or(text.trim().is_empty(), Vec::is_empty) {
                             return Err("message must contain text or an image".into());

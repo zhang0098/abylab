@@ -150,7 +150,10 @@ impl RequestContext {
                     result = &mut future => Ok(result),
                 };
             };
-            let until = Instant::now() + window;
+            let last = *self.progress.last.lock().unwrap_or_else(|p| p.into_inner());
+            let until = last
+                .checked_add(window)
+                .unwrap_or_else(|| Instant::now() + window.saturating_sub(self.stalled_for()));
             tokio::select! {
                 biased;
                 _ = self.cancellation.cancelled() => return Err(Error::new(ErrorKind::Cancelled, "operation cancelled")),
@@ -223,4 +226,30 @@ impl RequestContext {
 
 pub(crate) fn records(ledger: &Ledger) -> Vec<RequestRecord> {
     ledger.lock().unwrap_or_else(|p| p.into_inner()).clone()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn wait_times_out_at_last_progress_plus_window() {
+        let ctx = RequestContext::new(
+            CancellationToken::new(),
+            Some(Duration::from_millis(80)),
+            1,
+            Ledger::default(),
+        )
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let started = Instant::now();
+        let err = ctx.wait(std::future::pending::<()>()).await.unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Timeout);
+        // Remaining window was ~30ms; resetting from Instant::now() would wait ~80ms.
+        assert!(
+            started.elapsed() < Duration::from_millis(70),
+            "wait overshot remaining stall window: {:?}",
+            started.elapsed()
+        );
+    }
 }

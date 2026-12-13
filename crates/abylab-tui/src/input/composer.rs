@@ -100,6 +100,7 @@ impl LayoutMap {
                 *row_chars = 0;
             };
 
+            let line_rows_start = rows.len();
             for (byte, g) in line.grapheme_indices(true) {
                 let _ = byte;
                 let chars = g.chars().count();
@@ -141,7 +142,7 @@ impl LayoutMap {
                     end_char: row_start + row_chars,
                     graphemes,
                 });
-            } else {
+            } else if rows.len() == line_rows_start {
                 // Empty logical line still occupies one screen row.
                 rows.push(RowLayout {
                     line: line_idx,
@@ -211,7 +212,7 @@ pub struct ComposerEditor {
     pub history: Vec<String>,
     pub hist_pos: Option<usize>,
     pub stash: String,
-    layout: Option<LayoutMap>,
+    layout: Option<(usize, LayoutMap)>,
     /// Mirrored cursor-following scroll top, kept in lockstep with the
     /// widget's internal viewport (same `next_scroll_top` recurrence).
     pub scroll_top: usize,
@@ -617,12 +618,13 @@ impl ComposerEditor {
 
     // --- visual-line (soft-wrap) motions ---------------------------------
 
-    /// Mirror of the widget's screen map; rebuilt when stale.
+    /// Mirror of the widget's screen map; rebuilt when stale or width changed.
     pub fn layout(&mut self, wrap_width: usize) -> &LayoutMap {
-        if self.layout.is_none() {
-            self.layout = Some(LayoutMap::new(self.lines(), wrap_width));
+        if self.layout.as_ref().is_none_or(|(w, _)| *w != wrap_width) {
+            let map = LayoutMap::new(self.lines(), wrap_width);
+            self.layout = Some((wrap_width, map));
         }
-        self.layout.as_ref().expect("layout built")
+        &self.layout.as_ref().expect("layout built").1
     }
 
     /// Char boundary before the grapheme at screen cell `(row, col)`

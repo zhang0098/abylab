@@ -83,8 +83,8 @@ pub(super) async fn delete_session_files(
         {
             errors.push(format!("session delete failed: {error}"));
         }
-        if let Some(home) = home
-            && let Err(error) = crate::queue_store::remove(&home, &workspace, &id)
+        if let Some(home) = home.as_deref().filter(|home| !home.is_empty())
+            && let Err(error) = crate::queue_store::remove(home, &workspace, &id)
         {
             errors.push(format!("queue delete failed: {error}"));
         }

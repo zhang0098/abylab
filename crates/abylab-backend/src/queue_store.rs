@@ -47,9 +47,10 @@ impl From<String> for QueuedRecord {
     }
 }
 
-/// Queues are isolated by workspace and losslessly escaped session id.
+/// Queues are isolated by canonicalized workspace and losslessly escaped session id.
 pub fn path(home: &str, workspace: &str, session: &str) -> PathBuf {
-    let workspace_hash = Sha256::digest(workspace.as_bytes());
+    let canonical = std::fs::canonicalize(workspace).unwrap_or_else(|_| PathBuf::from(workspace));
+    let workspace_hash = Sha256::digest(canonical.as_os_str().as_encoded_bytes());
     let workspace_key: String = workspace_hash
         .iter()
         .map(|byte| format!("{byte:02x}"))
@@ -91,7 +92,7 @@ pub fn load_checked(
     cfg: &crate::contract::DriverConfig,
     session: &str,
 ) -> Result<Vec<QueuedRecord>, String> {
-    let Some(home) = cfg.home.as_deref() else {
+    let Some(home) = cfg.home.as_deref().filter(|home| !home.is_empty()) else {
         return Ok(Vec::new());
     };
     let file = path(home, &cfg.workspace, session);

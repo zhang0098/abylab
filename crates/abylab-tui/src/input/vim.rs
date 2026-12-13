@@ -75,15 +75,21 @@ impl VimState {
     }
 
     fn normal_key(&mut self, key: &KeyEvent, editor: &mut ComposerEditor) -> bool {
+        // Esc cancels a pending two-key prefix (`d`/`g`) without leaking to the app.
+        if key.code == KeyCode::Esc && key.modifiers.is_empty() && self.pending.take().is_some() {
+            return true;
+        }
         // Ctrl/Alt/⌘ chords belong to the app keymap (steer, undo, …).
         if key.modifiers.intersects(
             KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER | KeyModifiers::META,
         ) {
+            self.pending = None;
             return false;
         }
         let KeyCode::Char(ch) = key.code else {
             // Enter / arrows / backspace keep their app behavior in
             // normal mode (they are handy even in vim).
+            self.pending = None;
             return false;
         };
 

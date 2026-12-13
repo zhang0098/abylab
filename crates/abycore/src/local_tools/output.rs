@@ -116,7 +116,7 @@ impl Log {
                     let directory = if directory.is_absolute() {
                         directory
                     } else {
-                        workspace.workspace_child(directory)
+                        workspace.config.root.join(directory)
                     };
                     let mut builder = std::fs::DirBuilder::new();
                     #[cfg(unix)]
@@ -243,39 +243,43 @@ pub(super) fn render(result: &BashResult, budget: usize) -> ToolOutput {
     } else {
         "\n[stderr]\n"
     };
-    let mut out_notice = notice(&result.stdout, false);
-    let mut err_notice = notice(&result.stderr, false);
-    let total = result.stdout.text.len()
-        + result.stderr.text.len()
-        + out_notice.len()
-        + err_notice.len()
-        + err_header.len()
-        + status.len();
-    let clipped = total > budget;
-    if clipped {
-        out_notice = notice(&result.stdout, !result.stdout.text.is_empty());
-        err_notice = notice(&result.stderr, !result.stderr.text.is_empty());
-    }
-    // Structured details retain both paths even when the model's budget cannot fit them.
-    if out_notice.len() + err_notice.len() + err_header.len() + status.len() + 8 > budget {
-        out_notice.clear();
-        err_notice.clear();
-    }
-    let available = budget
-        .saturating_sub(out_notice.len() + err_notice.len() + err_header.len() + status.len());
-    let out_budget = if result.stderr.text.is_empty() {
-        available
-    } else if result.stdout.text.is_empty() {
-        0
-    } else {
-        let half = available / 2;
-        if result.stderr.text.len() < half {
-            available - result.stderr.text.len()
-        } else {
-            half.min(result.stdout.text.len())
+    let mut out_clipped = false;
+    let mut err_clipped = false;
+    let mut out_notice;
+    let mut err_notice;
+    let mut out_budget;
+    let mut err_budget;
+    loop {
+        out_notice = notice(&result.stdout, out_clipped);
+        err_notice = notice(&result.stderr, err_clipped);
+        // Structured details retain both paths even when the model's budget cannot fit them.
+        if out_notice.len() + err_notice.len() + err_header.len() + status.len() + 8 > budget {
+            out_notice.clear();
+            err_notice.clear();
         }
-    };
-    let err_budget = available.saturating_sub(out_budget.min(result.stdout.text.len()));
+        let available = budget
+            .saturating_sub(out_notice.len() + err_notice.len() + err_header.len() + status.len());
+        out_budget = if result.stderr.text.is_empty() {
+            available
+        } else if result.stdout.text.is_empty() {
+            0
+        } else {
+            let half = available / 2;
+            if result.stderr.text.len() < half {
+                available - result.stderr.text.len()
+            } else {
+                half.min(result.stdout.text.len())
+            }
+        };
+        err_budget = available.saturating_sub(out_budget.min(result.stdout.text.len()));
+        let next_out = !result.stdout.text.is_empty() && out_budget < result.stdout.text.len();
+        let next_err = !result.stderr.text.is_empty() && err_budget < result.stderr.text.len();
+        if (next_out, next_err) == (out_clipped, err_clipped) {
+            break;
+        }
+        out_clipped = next_out;
+        err_clipped = next_err;
+    }
     let mut content = format!(
         "{}{}{}{}{}{}",
         tail(&result.stdout.text, out_budget),
@@ -288,6 +292,17 @@ pub(super) fn render(result: &BashResult, budget: usize) -> ToolOutput {
     if content.is_empty() {
         content = "(no output)".into();
     }
+    let clipped = out_clipped || err_clipped;
+    let details = serde_json::to_value(result).unwrap_or_else(|_| {
+        let mut lossy = result.clone();
+        if let Some(path) = lossy.stdout.spill_path.take() {
+            lossy.stdout.spill_path = Some(PathBuf::from(path.to_string_lossy().into_owned()));
+        }
+        if let Some(path) = lossy.stderr.spill_path.take() {
+            lossy.stderr.spill_path = Some(PathBuf::from(path.to_string_lossy().into_owned()));
+        }
+        serde_json::to_value(lossy).expect("lossy Bash result is serializable")
+    });
     ToolOutput {
         content,
         is_error: false,
@@ -295,7 +310,7 @@ pub(super) fn render(result: &BashResult, budget: usize) -> ToolOutput {
             || result.stdout.truncated
             || result.stderr.truncated
             || !result.output_complete,
-        details: Some(serde_json::to_value(result).expect("serializable Bash result")),
+        details: Some(details),
         meta: None,
     }
     .bounded(budget)

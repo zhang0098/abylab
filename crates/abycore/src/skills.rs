@@ -448,8 +448,12 @@ fn fill_fields(front: &str, fields: &mut BTreeMap<String, String>) {
     // Row 0 is the opening fence.
     let mut index = 1;
     while index < lines.len() {
-        let line = lines[index].trim();
+        let raw = lines[index];
         index += 1;
+        if raw.starts_with([' ', '\t']) {
+            continue;
+        }
+        let line = raw.trim();
         if line.is_empty() || line.starts_with('#') || line == "---" {
             continue;
         }
@@ -1087,6 +1091,18 @@ mod tests {
                 .unwrap()
                 .content
                 .contains("No skills")
+        );
+    }
+
+    #[test]
+    fn nested_frontmatter_keys_do_not_clobber_top_level_fields() {
+        let mut fields = BTreeMap::new();
+        let front = "---\nname: deploy\ndescription: Deploy service\nauthor:\n  name: Jane Doe\n  description: Nested bio\n---\n";
+        fill_fields(front, &mut fields);
+        assert_eq!(fields.get("name").map(String::as_str), Some("deploy"));
+        assert_eq!(
+            fields.get("description").map(String::as_str),
+            Some("Deploy service")
         );
     }
 }

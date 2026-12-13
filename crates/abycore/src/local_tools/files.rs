@@ -160,7 +160,11 @@ impl Tool for WriteTool {
                 operation.session.observe(key.clone(), Some(committed));
                 let verb = if previous.is_some() { "Updated" } else { "Created" };
                 let mut output = confirmation(format!("<path>{}</path>\n<type>file</type>\n<content>\n{verb} file\n</content>",key.display()), operation);
-                let mut details = edit::details(&key.to_string_lossy(), before.as_deref(), &input.content, workspace.config.max_diff_bytes);
+                let mut details = if previous.is_some() && before.is_none() {
+                    json!({"path": key.to_string_lossy(), "diffs": [], "diffOmitted": true})
+                } else {
+                    edit::details(&key.to_string_lossy(), before.as_deref(), &input.content, workspace.config.max_diff_bytes)
+                };
                 details["operation"] = json!(if previous.is_some() {"update"} else {"create"});
                 output.details = Some(details);
                 Ok(output)

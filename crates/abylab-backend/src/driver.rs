@@ -52,6 +52,7 @@ pub struct DriverHandle {
     query_tx: mpsc::UnboundedSender<Cmd>,
     interrupt_tx: mpsc::UnboundedSender<()>,
     steer_tx: mpsc::UnboundedSender<SteerRequest>,
+    shutdown: CancellationToken,
     join: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -82,6 +83,7 @@ impl DriverHandle {
     /// Stop the loop, cancel any turn; the join happens when the handle
     /// (and its clones) drop.
     pub fn shutdown(&self) {
+        self.shutdown.cancel();
         let _ = self.cmd_tx.send(Cmd::Shutdown);
         self.interrupt();
     }
@@ -89,6 +91,7 @@ impl DriverHandle {
 
 impl Drop for DriverHandle {
     fn drop(&mut self) {
+        self.shutdown.cancel();
         let _ = self.cmd_tx.send(Cmd::Shutdown);
         self.interrupt();
         if let Some(join) = self.join.take() {
@@ -110,10 +113,28 @@ pub fn spawn(
     {
         return Err("--max-tokens must be between 1 and 4294967295".into());
     }
+    if cfg.limits.max_requests == 0 {
+        return Err("max_requests must be positive".into());
+    }
+    if cfg.limits.max_tool_calls == 0 {
+        return Err("max_tool_calls must be positive".into());
+    }
+    if cfg.limits.tool_timeout.is_zero() {
+        return Err("tool_timeout must be positive".into());
+    }
+    if cfg
+        .limits
+        .run_timeout
+        .is_some_and(|timeout| timeout.is_zero())
+    {
+        return Err("run_timeout must be positive".into());
+    }
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<Cmd>();
     let (query_tx, query_rx) = mpsc::unbounded_channel::<Cmd>();
     let (interrupt_tx, interrupt_rx) = mpsc::unbounded_channel::<()>();
     let (steer_tx, steer_rx) = mpsc::unbounded_channel::<SteerRequest>();
+    let shutdown = CancellationToken::new();
+    let drive_shutdown = shutdown.clone();
     let join = std::thread::Builder::new()
         .name("aby-driver".into())
         .spawn(move || {
@@ -130,13 +151,14 @@ pub fn spawn(
                     return;
                 }
             };
-            runtime.block_on(drive(
+            runtime.block_on(drive_with_shutdown(
                 cfg,
                 cmd_rx,
                 query_rx,
                 interrupt_rx,
                 steer_rx,
                 Arc::new(sink),
+                drive_shutdown,
             ));
         })
         .map_err(|err| format!("spawn aby driver: {err}"))?;
@@ -145,6 +167,7 @@ pub fn spawn(
         query_tx,
         interrupt_tx,
         steer_tx,
+        shutdown,
         join: Some(join),
     })
 }
@@ -568,13 +591,35 @@ async fn next_command(
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 async fn drive(
+    cfg: DriverConfig,
+    cmd_rx: mpsc::UnboundedReceiver<Cmd>,
+    query_rx: mpsc::UnboundedReceiver<Cmd>,
+    interrupt_rx: mpsc::UnboundedReceiver<()>,
+    steer_rx: mpsc::UnboundedReceiver<SteerRequest>,
+    sink: Arc<dyn Fn(Event) + Send + Sync>,
+) {
+    drive_with_shutdown(
+        cfg,
+        cmd_rx,
+        query_rx,
+        interrupt_rx,
+        steer_rx,
+        sink,
+        CancellationToken::new(),
+    )
+    .await;
+}
+
+async fn drive_with_shutdown(
     cfg: DriverConfig,
     cmd_rx: mpsc::UnboundedReceiver<Cmd>,
     query_rx: mpsc::UnboundedReceiver<Cmd>,
     mut interrupt_rx: mpsc::UnboundedReceiver<()>,
     mut steer_rx: mpsc::UnboundedReceiver<SteerRequest>,
     sink: Arc<dyn Fn(Event) + Send + Sync>,
+    shutdown: CancellationToken,
 ) {
     let ctl = |event: CtlEvent| sink(Event::Ctl(event));
     let mut cmd_rx = Commands::new(cmd_rx);
@@ -794,8 +839,21 @@ async fn drive(
         ctl(CtlEvent::TuiOpFailed(error));
     }
 
-    while let Some(cmd) = next_command(&mut cmd_rx, &mut goal_rx, &mut steer_rx, &inbox, &ctl).await
-    {
+    loop {
+        if shutdown.is_cancelled() {
+            break;
+        }
+        let cmd = tokio::select! {
+            biased;
+            _ = shutdown.cancelled() => break,
+            cmd = next_command(&mut cmd_rx, &mut goal_rx, &mut steer_rx, &inbox, &ctl) => {
+                let Some(cmd) = cmd else { break };
+                cmd
+            }
+        };
+        if shutdown.is_cancelled() {
+            break;
+        }
         let Some(cmd) = (QueueContext {
             session: &active_session,
             inbox: &inbox,
@@ -1234,9 +1292,19 @@ async fn drive(
                             ctl(CtlEvent::TuiOpFailed(error));
                         }
                     }
-                    Err(error) => ctl(CtlEvent::SessionSwitchFailed(format!(
-                        "session {deleted} deleted, but a fresh session could not open: {error}"
-                    ))),
+                    Err(error) => {
+                        active_session = next_id;
+                        resume_target = None;
+                        if let Err(bind_error) = inbox.bind(&active_session, None).await {
+                            ctl(CtlEvent::TuiOpFailed(bind_error));
+                        }
+                        if let Some(delete_error) = delete_error {
+                            ctl(CtlEvent::TuiOpFailed(delete_error));
+                        }
+                        ctl(CtlEvent::SessionSwitchFailed(format!(
+                            "session {deleted} deleted, but a fresh session could not open: {error}"
+                        )));
+                    }
                 }
             }
             Cmd::ListSessions { prefix } => {
@@ -1298,15 +1366,15 @@ async fn drive(
                 emit_permission_facts(&sink, &active_session, permission_mode);
             }
             Cmd::SetApiKey { key } => {
-                api_key = key
+                let next_key = key
                     .as_deref()
                     .map(str::trim)
                     .filter(|key| !key.is_empty())
                     .unwrap_or_default()
                     .to_string();
-                // The query task fetches catalogs with whatever key is live.
-                *live_key.lock().expect("key lock") = api_key.clone();
-                if api_key.is_empty() {
+                if next_key.is_empty() {
+                    api_key.clear();
+                    *live_key.lock().expect("key lock") = String::new();
                     // `logout`: abycore refuses a keyless client config, so a
                     // running agent keeps its old key until /new or restart;
                     // the durable store is already cleared by the TUI.
@@ -1320,14 +1388,14 @@ async fn drive(
                 // pinned to the delegation they were launched with.
                 if let Some(current) = agent.as_mut() {
                     let rotate = (|| -> abycore::Result<()> {
-                        let mut config = ClientConfig::new(&api_key);
+                        let mut config = ClientConfig::new(&next_key);
                         host.messages.configure(&mut config)?;
                         if let Some(url) = &cfg.base_url {
                             config.base_url = url.clone();
                         }
                         let client = DeepSeekClient::new(config)?;
                         current
-                            .replace_tools(host.web.tools(&api_key, host.web_limiter.clone())?)?;
+                            .replace_tools(host.web.tools(&next_key, host.web_limiter.clone())?)?;
                         current.set_client(client);
                         Ok(())
                     })();
@@ -1337,10 +1405,12 @@ async fn drive(
                         )));
                         continue;
                     }
+                    api_key = next_key;
+                    *live_key.lock().expect("key lock") = api_key.clone();
                 } else if let Some(local) = local.as_ref() {
                     let ctx = AgentContext {
                         local,
-                        api_key: &api_key,
+                        api_key: &next_key,
                         base_url: cfg.base_url.as_deref(),
                         store: store.as_ref(),
                         session_id: &active_session,
@@ -1354,6 +1424,8 @@ async fn drive(
                     };
                     match result {
                         Ok(next) => {
+                            api_key = next_key;
+                            *live_key.lock().expect("key lock") = api_key.clone();
                             agent = Some(next);
                             bind_session(
                                 agent.as_ref().unwrap(),
@@ -1380,6 +1452,9 @@ async fn drive(
                             continue;
                         }
                     }
+                } else {
+                    api_key = next_key;
+                    *live_key.lock().expect("key lock") = api_key.clone();
                 }
                 if agent.is_some() {
                     ctl(CtlEvent::TuiOpDone(
@@ -1396,11 +1471,15 @@ async fn drive(
             | Cmd::UpdateQueue { .. } => unreachable!("queue commands handled above"),
             Cmd::Prompt { text } => {
                 let Some(agent) = agent.as_mut() else {
-                    if steered && let Some(message_id) = delivery {
-                        ctl(CtlEvent::SteerSettled {
-                            message_id,
-                            deferred: true,
-                        });
+                    if let Some(item_id) = delivery {
+                        if !steered {
+                            let _ = inbox.defer(item_id).await;
+                        } else {
+                            ctl(CtlEvent::SteerSettled {
+                                message_id: item_id,
+                                deferred: true,
+                            });
+                        }
                     }
                     ctl(CtlEvent::Error(
                         "agent unavailable — /login <apikey> first, or restart abylab".into(),
@@ -1422,11 +1501,15 @@ async fn drive(
                         continue;
                     }
                     Err(error) => {
-                        if steered && let Some(message_id) = delivery {
-                            ctl(CtlEvent::SteerSettled {
-                                message_id,
-                                deferred: true,
-                            });
+                        if let Some(item_id) = delivery {
+                            if !steered {
+                                let _ = inbox.defer(item_id).await;
+                            } else {
+                                ctl(CtlEvent::SteerSettled {
+                                    message_id: item_id,
+                                    deferred: true,
+                                });
+                            }
                         }
                         ctl(CtlEvent::Error(error));
                         continue;
@@ -1728,6 +1811,9 @@ async fn fresh_agent(
             ..ModelOptions::default()
         },
     );
+    // Validate client credentials and tools before creating any durable session
+    // files on disk so a failed open never leaves an orphaned empty session.
+    let (inner, last_turn) = build_inner_agent(ctx, snapshot.clone())?;
     let store = ctx
         .store
         .cloned()
@@ -1742,11 +1828,11 @@ async fn fresh_agent(
     let persist = Arc::new(PersistState::with_writer(&store, writer)?);
     // An input can be queued before the first run. Commit the empty session
     // now so a crash in that window still has a resumable owner/configuration.
-    if let Err(error) = persist.save(snapshot.clone()).await {
+    if let Err(error) = persist.save(snapshot).await {
         let _ = persist.close().await;
         return Err(error);
     }
-    build_agent(ctx, snapshot, Some(persist))
+    Ok(attach_agent(ctx, inner, last_turn, Some(persist)))
 }
 
 /// The snapshot and writer come from one locked read; no pre-lock state is used.
@@ -1763,25 +1849,37 @@ async fn resume_agent(ctx: &AgentContext<'_>) -> abycore::Result<SessionAgent> {
     .await
     .map_err(|error| storage_error(error.to_string()))??;
     let persist = Arc::new(PersistState::with_writer(&store, writer)?);
-    let mut agent = build_agent(ctx, snapshot, Some(persist))?;
+    let (inner, last_turn) = match build_inner_agent(ctx, snapshot) {
+        Ok(parts) => parts,
+        Err(error) => {
+            let _ = persist.close().await;
+            return Err(error);
+        }
+    };
+    let mut agent = attach_agent(ctx, inner, last_turn, Some(persist));
     if agent
         .goal()
         .is_some_and(|goal| goal.status == abycore::GoalStatus::Active)
     {
-        agent.update_goal(
+        if let Err(error) = agent.update_goal(
             abycore::GoalStatus::Paused,
             Some("session restored; use /goal resume".into()),
-        )?;
-        agent.save().await?;
+        ) {
+            let _ = agent.close().await;
+            return Err(error);
+        }
+        if let Err(error) = agent.save().await {
+            let _ = agent.close().await;
+            return Err(error);
+        }
     }
     Ok(agent)
 }
 
-fn build_agent(
+fn build_inner_agent(
     ctx: &AgentContext<'_>,
     mut snapshot: abycore::SessionSnapshot,
-    persist: Option<Arc<PersistState>>,
-) -> abycore::Result<SessionAgent> {
+) -> abycore::Result<(Agent, u64)> {
     let mut config = ClientConfig::new(ctx.api_key);
     ctx.host.messages.configure(&mut config)?;
     if let Some(url) = ctx.base_url {
@@ -1814,6 +1912,15 @@ fn build_agent(
             .web
             .tools(ctx.api_key, ctx.host.web_limiter.clone())?,
     )?;
+    Ok((inner, last_turn))
+}
+
+fn attach_agent(
+    ctx: &AgentContext<'_>,
+    inner: Agent,
+    last_turn: u64,
+    persist: Option<Arc<PersistState>>,
+) -> SessionAgent {
     let mut agent = SessionAgent {
         inner,
         persist,
@@ -1823,7 +1930,7 @@ fn build_agent(
     };
     agent.set_policy(ctx.local.permission_mode(), ctx.host);
     ctx.host.agent_sessions.attach(agent.id(), ctx.session_id);
-    Ok(agent)
+    agent
 }
 
 fn bind_session(
@@ -2165,6 +2272,11 @@ async fn compact_view(
         return Ok(None);
     }
     let cuts: Vec<_> = before.cuts.iter().map(|cut| cut.index).collect();
+    let fresh_cuts: Vec<_> = cuts
+        .iter()
+        .copied()
+        .filter(|&index| index > before.compacted_through)
+        .collect();
     let mut suffix = vec![0usize; items.len() + 1];
     for cut in &before.cuts {
         suffix[cut.index] = cut.suffix_bytes;
@@ -2173,11 +2285,13 @@ async fn compact_view(
     // available, so the trigger and the retention speak the same unit.
     let bytes_per_token = before.bytes_per_token() as u64;
     let end = match (policy, trigger) {
-        // One maximal head reduction: keep only the current turn, whatever the
-        // retention policy says.
-        (_, CompactTrigger::Overflow) => {
-            last_turn_start(&items, &cuts).or_else(|| retained_cut(&cuts, &suffix, 0))
-        }
+        // One maximal head reduction: advance strictly past any already-compacted
+        // prefix so an overflowing turn starting at `compacted_through` does not
+        // short-circuit onto the old summary alone; fall back to `cuts` only if
+        // nothing exists after `compacted_through`.
+        (_, CompactTrigger::Overflow) => last_turn_start(&items, &fresh_cuts)
+            .or_else(|| retained_cut(&fresh_cuts, &suffix, 0))
+            .or_else(|| retained_cut(&cuts, &suffix, 0)),
         (Some(policy), CompactTrigger::Manual) => retained_cut(
             &cuts,
             &suffix,
@@ -4831,5 +4945,212 @@ mod tests {
             edited.parts,
             "an uncommitted input already in the live transcript stays immutable"
         );
+    }
+
+    #[tokio::test]
+    async fn compact_view_skips_cuts_at_or_before_compacted_through() {
+        let server = FakeProvider::start(vec!["condensed"], Duration::ZERO).await;
+        let mut config = ClientConfig::new("fixture-key");
+        config.base_url = server.url.clone();
+        let client = DeepSeekClient::new(config).unwrap();
+        let mut snapshot = abycore::SessionSnapshot::new("test", ModelOptions::default());
+        snapshot.items = vec![
+            abycore::Item::user("first turn question ".repeat(40)),
+            abycore::Item::Message {
+                role: abycore::MessageRole::Assistant,
+                id: None,
+                source: None,
+                content: vec![abycore::ContentPart::OutputText {
+                    text: "first turn answer ".repeat(40),
+                }],
+            },
+            abycore::Item::user("second turn overflowing payload ".repeat(60)),
+        ];
+        snapshot.needs_response = true;
+        let mut agent = Agent::restore(client, snapshot).unwrap();
+        // Compact [0, 2) so compacted_through == 2 and the newest user turn starts at 2.
+        agent.compact(0, 2, "short summary").unwrap();
+        // Overflow compaction must advance past compacted_through (2) to item 3,
+        // rather than re-picking last_turn_start == 2 and leaving the overflowing turn intact.
+        let overflow = compact_view(
+            &mut agent,
+            Some(CompactionConfig::default()),
+            CompactTrigger::Overflow,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap()
+        .expect("overflow should compact past compacted_through");
+        assert_eq!(overflow.items, 3);
+        assert_eq!(server.requests.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn shutdown_token_preempts_queued_commands() {
+        let workspace = scratch_dir("shutdown-preempt");
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let (_query_tx, query_rx) = mpsc::unbounded_channel();
+        let (_interrupt_tx, interrupt_rx) = mpsc::unbounded_channel();
+        let (_steer_tx, steer_rx) = mpsc::unbounded_channel();
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let captured = Arc::clone(&events);
+        let sink: Arc<dyn Fn(Event) + Send + Sync> = Arc::new(move |event| {
+            captured.lock().expect("event lock").push(event);
+        });
+        cmd_tx
+            .send(Cmd::SetPermission {
+                preset: "read-only".into(),
+            })
+            .unwrap();
+        let shutdown = CancellationToken::new();
+        shutdown.cancel();
+        drive_with_shutdown(
+            DriverConfig {
+                messages: Default::default(),
+                web: Default::default(),
+                session_id: "shutdown-preempt".into(),
+                resume: None,
+                sessions_root: None,
+                home: None,
+                workspace: workspace.to_string_lossy().into_owned(),
+                model: "deepseek-flash".into(),
+                reasoning: "off".into(),
+                permission: None,
+                max_tokens: None,
+                api_key: Some("test-key".into()),
+                base_url: None,
+                limits: TurnLimits::default(),
+                compaction: None,
+            },
+            cmd_rx,
+            query_rx,
+            interrupt_rx,
+            steer_rx,
+            sink,
+            shutdown,
+        )
+        .await;
+        let saw_read_only = events.lock().unwrap().iter().any(|event| {
+            matches!(
+                event,
+                Event::Ui(UiEvent::SandboxMode { mode, .. }) if mode == "read-only"
+            )
+        });
+        assert!(
+            !saw_read_only,
+            "preempted shutdown must not execute queued commands"
+        );
+        std::fs::remove_dir_all(workspace).unwrap();
+    }
+
+    #[tokio::test]
+    async fn failed_delete_unbinds_deleted_session_so_login_opens_fresh() {
+        let workspace = scratch_dir("delete-unbind");
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let (_query_tx, query_rx) = mpsc::unbounded_channel();
+        let (_interrupt_tx, interrupt_rx) = mpsc::unbounded_channel();
+        let (_steer_tx, steer_rx) = mpsc::unbounded_channel();
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let captured = Arc::clone(&events);
+        let sink: Arc<dyn Fn(Event) + Send + Sync> = Arc::new(move |event| {
+            captured.lock().expect("event lock").push(event);
+        });
+        // Logout -> DeleteSession (fails because keyless) -> Login (must open fresh, not deleted id)
+        cmd_tx.send(Cmd::SetApiKey { key: None }).unwrap();
+        cmd_tx
+            .send(Cmd::DeleteSession {
+                session_id: "doomed".into(),
+            })
+            .unwrap();
+        cmd_tx
+            .send(Cmd::SetApiKey {
+                key: Some("fresh-key".into()),
+            })
+            .unwrap();
+        cmd_tx.send(Cmd::Shutdown).unwrap();
+        drive(
+            DriverConfig {
+                messages: Default::default(),
+                web: Default::default(),
+                session_id: "doomed".into(),
+                resume: None,
+                sessions_root: Some(workspace.join("sessions").to_string_lossy().into_owned()),
+                home: Some(workspace.join("home").to_string_lossy().into_owned()),
+                workspace: workspace.to_string_lossy().into_owned(),
+                model: "deepseek-flash".into(),
+                reasoning: "off".into(),
+                permission: None,
+                max_tokens: None,
+                api_key: Some("initial-key".into()),
+                base_url: None,
+                limits: TurnLimits::default(),
+                compaction: None,
+            },
+            cmd_rx,
+            query_rx,
+            interrupt_rx,
+            steer_rx,
+            sink,
+        )
+        .await;
+        let bound_sessions: Vec<String> = events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|event| match event {
+                Event::Ctl(CtlEvent::SessionBound { session_id, .. }) => Some(session_id.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            bound_sessions.len(),
+            2,
+            "expected initial + post-login fresh bind"
+        );
+        assert_eq!(bound_sessions[0], "doomed");
+        assert_ne!(
+            bound_sessions[1], "doomed",
+            "login after failed delete must not resurrect the deleted session id"
+        );
+        std::fs::remove_dir_all(workspace).unwrap();
+    }
+
+    #[tokio::test]
+    async fn stale_idle_interrupts_do_not_abort_new_goal() {
+        let workspace = scratch_dir("goal-stale-interrupt");
+        let server = FakeProvider::start(vec!["done"], Duration::ZERO).await;
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let (_query_tx, query_rx) = mpsc::unbounded_channel();
+        let (interrupt_tx, interrupt_rx) = mpsc::unbounded_channel();
+        let (_steer_tx, steer_rx) = mpsc::unbounded_channel();
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let captured = Arc::clone(&events);
+        let sink: Arc<dyn Fn(Event) + Send + Sync> = Arc::new(move |event| {
+            captured.lock().expect("event lock").push(event);
+        });
+        // Two stale idle interrupts before starting a 1-round goal.
+        interrupt_tx.send(()).unwrap();
+        interrupt_tx.send(()).unwrap();
+        cmd_tx
+            .send(Cmd::Goal {
+                arg: "@1 finish the task".into(),
+            })
+            .unwrap();
+        cmd_tx.send(Cmd::Shutdown).unwrap();
+        drive(
+            steer_test_config(&workspace, &server.url),
+            cmd_rx,
+            query_rx,
+            interrupt_rx,
+            steer_rx,
+            sink,
+        )
+        .await;
+        assert_eq!(
+            server.requests.lock().unwrap().len(),
+            1,
+            "goal round 1 must run instead of pausing on stale idle interrupts"
+        );
+        std::fs::remove_dir_all(workspace).unwrap();
     }
 }
