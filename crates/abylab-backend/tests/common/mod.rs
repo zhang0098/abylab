@@ -172,6 +172,37 @@ pub fn text_reply() -> String {
     text_body("msg-text", "done")
 }
 
+/// A reply carrying a signed thinking block followed by text, matching a live
+/// reasoning model's SSE output.
+pub fn thinking_text_body(id: &str, thinking: &str, signature: &str, text: &str) -> String {
+    let thinking = serde_json::Value::String(thinking.to_string()).to_string();
+    let signature = serde_json::Value::String(signature.to_string()).to_string();
+    let text = serde_json::Value::String(text.to_string()).to_string();
+    let mut body = message_start(id, FIXTURE_INPUT_TOKENS);
+    body.push_str(&block_start(0, r#"{"type":"thinking","thinking":""}"#));
+    body.push_str(&frame(
+        "content_block_delta",
+        &format!(
+            r#"{{"type":"content_block_delta","index":0,"delta":{{"type":"thinking_delta","thinking":{thinking}}}}}"#
+        ),
+    ));
+    body.push_str(&frame(
+        "content_block_delta",
+        &format!(
+            r#"{{"type":"content_block_delta","index":0,"delta":{{"type":"signature_delta","signature":{signature}}}}}"#
+        ),
+    ));
+    body.push_str(&block_stop(0));
+    body.push_str(&block_start(
+        1,
+        &format!(r#"{{"type":"text","text":{text}}}"#),
+    ));
+    body.push_str(&block_stop(1));
+    body.push_str(&message_delta("end_turn", FIXTURE_INPUT_TOKENS));
+    body.push_str(&message_stop());
+    body
+}
+
 pub fn incomplete_reply(id: &str) -> String {
     sse(
         id,

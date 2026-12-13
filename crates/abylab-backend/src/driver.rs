@@ -1000,49 +1000,89 @@ async fn drive(
                 model: next_model,
                 effort: next_effort,
             } => {
-                if agent
-                    .as_ref()
-                    .is_some_and(|agent| !agent.snapshot().items.is_empty())
-                    || (agent.is_none() && resume_target.is_some())
-                {
-                    ctl(CtlEvent::TuiOpFailed(
-                        "model is fixed for a live session — /new starts a fresh one".into(),
-                    ));
+                // Without an open agent, a pending `--resume` target has not
+                // restored yet (keyless boot awaiting `/login`, or startup
+                // restore failed): its stored model comes from its snapshot
+                // once opened, so refuse rather than caching an unrelated
+                // default.
+                if agent.is_none() && resume_target.is_some() {
+                    let message = if api_key.trim().is_empty() {
+                        "session has not opened yet — /login <apikey> to resume it first, or /new to start a fresh one / 会话尚未打开：请先 /login <apikey> 恢复会话，或 /new 开启新会话"
+                    } else {
+                        "session could not be restored — /resume another session or /new to start a fresh one / 会话未能恢复：请 /resume 其他会话或 /new 开启新会话"
+                    };
+                    ctl(CtlEvent::TuiOpFailed(message.into()));
                     continue;
                 }
-                let next_model = next_model.unwrap_or_else(|| model.clone());
-                let next_effort = next_effort.as_deref().map(parse_effort).unwrap_or(effort);
-                if let (Some(current), Some(local)) = (agent.as_ref(), local.as_ref()) {
-                    let mut snapshot = current.snapshot();
-                    snapshot.model.model = next_model.clone();
-                    snapshot.model.reasoning = next_effort;
-                    let ctx = AgentContext {
-                        local,
-                        api_key: &api_key,
-                        base_url: cfg.base_url.as_deref(),
-                        store: store.as_ref(),
-                        session_id: &active_session,
-                        subagents: subagents.as_ref(),
-                        host: &host,
-                    };
-                    match saved_agent(build_agent(&ctx, snapshot, current.persist.clone())).await {
-                        Ok(next) => agent = Some(next),
-                        Err(error) => {
-                            ctl(CtlEvent::TuiOpFailed(format!(
-                                "model switch failed: {error}"
-                            )));
-                            continue;
-                        }
+                // Resolve omitted fields against the live agent (which may have
+                // been resumed with a different model/effort than the driver's
+                // startup defaults), falling back to driver defaults only on
+                // keyless boot.
+                let (live_model, live_effort) = match agent.as_ref() {
+                    Some(current) => {
+                        let opts = current.snapshot().model;
+                        (opts.model, opts.reasoning)
                     }
-                }
-                model = next_model;
-                effort = next_effort;
-                if let Some(current) = &agent {
+                    None => (model.clone(), effort),
+                };
+                let (next_model, next_effort) = match resolve_switch(
+                    &live_model,
+                    live_effort,
+                    next_model,
+                    next_effort.as_deref(),
+                ) {
+                    Ok(resolved) => resolved,
+                    Err(message) => {
+                        ctl(CtlEvent::TuiOpFailed(message));
+                        if let Some(current) = agent.as_ref() {
+                            bind_session(current, &active_session, None, false, &sink);
+                        }
+                        continue;
+                    }
+                };
+                if let Some(current) = agent.as_mut() {
+                    if let Err(error) = current.set_model(next_model.clone(), next_effort) {
+                        ctl(CtlEvent::TuiOpFailed(format!(
+                            "model switch failed: {error}"
+                        )));
+                        bind_session(current, &active_session, None, false, &sink);
+                        continue;
+                    }
+                    if let Err(error) = current.save().await {
+                        // Keep memory in step with disk: `set_model` only
+                        // touches model options, so restoring the previous
+                        // (already valid) values undoes the switch entirely.
+                        let _ = current.set_model(live_model.clone(), live_effort);
+                        ctl(CtlEvent::TuiOpFailed(format!(
+                            "model switch not applied — saving the session failed: {error} / 模型切换未生效：会话保存失败：{error}"
+                        )));
+                        bind_session(current, &active_session, None, false, &sink);
+                        continue;
+                    }
+                    model = next_model.clone();
+                    effort = next_effort;
                     ctl(CtlEvent::TuiOpDone(format!(
                         "model → {model} · effort {}",
                         effort_label(effort)
                     )));
+                    if next_model != live_model
+                        && snapshot_has_visible_image(&current.snapshot())
+                        && abycore::model_capabilities(&next_model).is_some_and(|c| !c.images)
+                    {
+                        ctl(CtlEvent::Warning(format!(
+                            "this session has images in history, which {next_model} does not accept — /compact, switch back, or /new before sending / 当前会话历史包含图片，{next_model} 不支持图片输入：发送前请先 /compact、切回原模型或 /new"
+                        )));
+                    }
                     bind_session(current, &active_session, None, false, &sink);
+                } else {
+                    // Keyless boot: there is no agent yet, so remember the
+                    // choice for the session /login or /new opens.
+                    model = next_model;
+                    effort = next_effort;
+                    ctl(CtlEvent::TuiOpDone(format!(
+                        "model → {model} · effort {} · applies to the next session",
+                        effort_label(effort)
+                    )));
                 }
             }
             Cmd::NewSession { session_id: id } | Cmd::Resume { session_id: id } => {
@@ -1444,12 +1484,6 @@ async fn drive(
         ctl(CtlEvent::TuiOpFailed(error.to_string()));
     }
     let _ = inbox.barrier().await;
-}
-
-async fn saved_agent(result: abycore::Result<SessionAgent>) -> abycore::Result<SessionAgent> {
-    let agent = result?;
-    agent.save().await?;
-    Ok(agent)
 }
 
 fn report_turn_err(ctl: &impl Fn(CtlEvent), err: &abycore::Error, limits: TurnLimits) {
@@ -1895,13 +1929,18 @@ fn model_compaction(model: &str) -> Option<CompactionConfig> {
     })
 }
 
-fn parse_effort(raw: &str) -> ReasoningEffort {
-    match raw.to_ascii_lowercase().as_str() {
-        "off" | "none" => ReasoningEffort::Off,
-        "low" => ReasoningEffort::Low,
-        "max" => ReasoningEffort::Max,
-        _ => ReasoningEffort::High,
+fn try_parse_effort(raw: &str) -> Option<ReasoningEffort> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "off" | "none" => Some(ReasoningEffort::Off),
+        "low" => Some(ReasoningEffort::Low),
+        "high" => Some(ReasoningEffort::High),
+        "max" => Some(ReasoningEffort::Max),
+        _ => None,
     }
+}
+
+fn parse_effort(raw: &str) -> ReasoningEffort {
+    try_parse_effort(raw).unwrap_or(ReasoningEffort::High)
 }
 
 fn effort_label(effort: ReasoningEffort) -> &'static str {
@@ -1911,6 +1950,60 @@ fn effort_label(effort: ReasoningEffort) -> &'static str {
         ReasoningEffort::High => "high",
         ReasoningEffort::Max => "max",
     }
+}
+
+/// Resolve a `/model` · `/effort` request against the live values: a field the
+/// request leaves out keeps whatever the session already runs, while blank
+/// model names or unknown reasoning efforts are rejected.
+fn resolve_switch(
+    model: &str,
+    effort: ReasoningEffort,
+    next_model: Option<String>,
+    next_effort: Option<&str>,
+) -> Result<(String, ReasoningEffort), String> {
+    let model = match next_model {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err("model name cannot be empty / 模型名不能为空".into());
+            }
+            trimmed.to_string()
+        }
+        None => model.to_string(),
+    };
+    let effort = match next_effort {
+        Some(raw) => try_parse_effort(raw).ok_or_else(|| {
+            format!(
+                "unknown reasoning effort `{raw}` — expected off, low, high or max / 未知推理强度 `{raw}`，可选 off、low、high、max"
+            )
+        })?,
+        None => effort,
+    };
+    Ok((model, effort))
+}
+
+/// Whether the uncompacted, model-visible portion of a session snapshot still
+/// carries image input.
+fn snapshot_has_visible_image(snapshot: &abycore::SessionSnapshot) -> bool {
+    let has_image = |items: &[abycore::Item]| {
+        items.iter().any(|item| {
+            matches!(
+                item,
+                abycore::Item::Message { content, .. }
+                    if content
+                        .iter()
+                        .any(|part| matches!(part, abycore::ContentPart::InputImage { .. }))
+            )
+        })
+    };
+    let mut cursor = 0usize;
+    for compaction in &snapshot.compactions {
+        if has_image(&snapshot.items[cursor..compaction.start]) {
+            return true;
+        }
+        cursor = compaction.end;
+    }
+    has_image(&snapshot.items[cursor..])
 }
 
 /// Supply explicit error outputs for any unresolved tool calls, in transcript
@@ -2452,6 +2545,75 @@ fn first_user_text(snapshot: &abycore::SessionSnapshot) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A mid-session switch rides the fields the request carries: `/effort max`
+    /// alone never resets the model, `/model x` alone keeps the effort, and
+    /// unknown effort spellings or blank models are rejected.
+    #[test]
+    fn model_switch_keeps_the_fields_the_request_omits() {
+        assert_eq!(
+            resolve_switch("deepseek-flash", ReasoningEffort::High, None, Some("max")),
+            Ok(("deepseek-flash".to_string(), ReasoningEffort::Max))
+        );
+        assert_eq!(
+            resolve_switch(
+                "deepseek-flash",
+                ReasoningEffort::High,
+                Some("deepseek-v4-pro".into()),
+                None
+            ),
+            Ok(("deepseek-v4-pro".to_string(), ReasoningEffort::High))
+        );
+        assert_eq!(
+            resolve_switch("deepseek-flash", ReasoningEffort::Low, None, None),
+            Ok(("deepseek-flash".to_string(), ReasoningEffort::Low))
+        );
+        assert!(
+            resolve_switch(
+                "deepseek-flash",
+                ReasoningEffort::High,
+                None,
+                Some("medium")
+            )
+            .is_err(),
+            "unknown effort spelling is rejected instead of falling back to high"
+        );
+        assert!(
+            resolve_switch(
+                "deepseek-flash",
+                ReasoningEffort::High,
+                Some("   ".into()),
+                None
+            )
+            .is_err(),
+            "blank model name is rejected"
+        );
+    }
+
+    /// Image-capability advisories inspect only the model-visible suffix: an
+    /// image that has already been compacted away no longer blocks a switch.
+    #[test]
+    fn visible_image_check_ignores_compacted_history() {
+        let mut snapshot = abycore::SessionSnapshot::new(SYSTEM_PROMPT, ModelOptions::default());
+        snapshot.items.push(abycore::Item::Message {
+            id: None,
+            role: abycore::MessageRole::User,
+            content: vec![abycore::ContentPart::InputImage {
+                media_type: "image/png".into(),
+                data: "AAAA".into(),
+            }],
+            source: None,
+        });
+        snapshot.items.push(abycore::Item::user("later text"));
+        assert!(snapshot_has_visible_image(&snapshot));
+
+        snapshot.compactions.push(abycore::Compaction {
+            start: 0,
+            end: 1,
+            summary: "summary".into(),
+        });
+        assert!(!snapshot_has_visible_image(&snapshot));
+    }
 
     /// A live tool call reaches the TUI in three pieces, all keyed by the call
     /// id: streamed deltas, the completed arguments, then execution start.

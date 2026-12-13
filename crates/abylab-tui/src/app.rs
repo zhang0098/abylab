@@ -203,7 +203,7 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
     },
     SlashCommand {
         name: "effort",
-        usage: "/effort [off|high|max]",
+        usage: "/effort [off|low|high|max]",
         desc: "reasoning effort for this session",
     },
     SlashCommand {
@@ -1950,6 +1950,7 @@ impl App {
                     "off",
                     self.locale.tr("disable extended reasoning", "关闭扩展推理"),
                 ),
+                plain("low", self.locale.tr("low reasoning effort", "低推理强度")),
                 plain(
                     "high",
                     self.locale.tr("high reasoning effort", "高推理强度"),
@@ -2276,6 +2277,9 @@ impl App {
                         // model, and a rejected /model never moves this row.
                         if let Some(model) = model {
                             self.cfg.model = model;
+                            if self.selected_model.as_deref() != Some(self.cfg.model.as_str()) {
+                                self.selected_model = None;
+                            }
                         }
                         if let Some(effort) = effort {
                             self.modes.effort = Some(effort);
@@ -4405,21 +4409,16 @@ impl App {
                         self.prompt_flash_lines = None;
                     }
                     PickerKind::Effort => {
+                        // The driver validates and acks with `TuiOpDone` +
+                        // `SessionBound`, which updates the chip and persists
+                        // the confirmed effort instead of staging an unacked one.
                         let effort = item.id;
-                        self.modes.effort = Some(effort.clone());
                         ctl.send(Cmd::SelectModel {
                             session_id: self.session_id.clone(),
                             provider: None,
                             model: None,
-                            effort: Some(effort.clone()),
+                            effort: Some(effort),
                         });
-                        self.transcript.push_notice(
-                            NoticeLevel::Info,
-                            format!(
-                                "{} → {effort}",
-                                self.locale.tr("reasoning effort", "推理强度")
-                            ),
-                        );
                     }
                 }
             }
@@ -5057,7 +5056,7 @@ impl App {
             })
             .collect();
         if items.is_empty() {
-            items = ["off", "high", "max"]
+            items = ["off", "low", "high", "max"]
                 .iter()
                 .map(|e| PickerItem {
                     id: e.to_string(),
@@ -5243,7 +5242,8 @@ impl App {
     }
 
     fn set_model(&mut self, model: String, ctl: &Controller) {
-        if model == self.cfg.model {
+        let current = self.selected_model.as_deref().unwrap_or(&self.cfg.model);
+        if model == current {
             return;
         }
         self.selected_model = Some(model.clone());
@@ -5694,7 +5694,6 @@ impl App {
                         model: None,
                         effort: Some(arg.to_string()),
                     });
-                    self.modes.effort = Some(arg.to_string());
                 }
             }
             "permission" => {
@@ -8030,6 +8029,69 @@ mod mode_tests {
     }
 
     #[test]
+    fn effort_switch_waits_for_session_bound_instead_of_staging_unacked_values() {
+        let (mut app, ctl, _rx) = test_app();
+        app.modes.effort = Some("high".into());
+
+        // Typing an invalid or unconfirmed effort does not overwrite the chip.
+        app.run_slash("effort", "bogus", &ctl);
+        assert_eq!(app.modes.effort.as_deref(), Some("high"));
+
+        // Selecting from the effort picker also waits for the driver's bind.
+        app.open_effort_picker(vec!["off".into(), "low".into()], None);
+        app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), &ctl);
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &ctl);
+        assert_eq!(app.modes.effort.as_deref(), Some("high"));
+
+        // Once the driver confirms via SessionBound, the chip updates.
+        app.handle(
+            AppEvent::Ctl(CtlEvent::SessionBound {
+                session_id: app.session_id.clone(),
+                notice: None,
+                model: Some(app.cfg.model.clone()),
+                effort: Some("low".into()),
+            }),
+            &ctl,
+        );
+        assert_eq!(app.modes.effort.as_deref(), Some("low"));
+    }
+
+    #[test]
+    fn rejected_model_switch_clears_stale_selected_model_and_allows_revert() {
+        let (mut app, _ctl, _rx) = test_app();
+        let (ctl, commands) = crate::controller::test_controller();
+        app.cfg.model = "deepseek-flash".into();
+
+        // Switching to B and immediately back to A before SessionBound must send
+        // both commands instead of dropping A as a no-op against stale cfg.model.
+        app.set_model("deepseek-v4-pro".into(), &ctl);
+        app.set_model("deepseek-flash".into(), &ctl);
+        let sent: Vec<String> = std::iter::from_fn(|| commands.try_recv().ok())
+            .filter_map(|cmd| match cmd {
+                Cmd::SelectModel { model, .. } => model,
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sent, ["deepseek-v4-pro", "deepseek-flash"]);
+
+        // If the driver re-binds the live model after a rejected switch, the
+        // mismatched selected_model is cleared.
+        app.set_model("nonexistent".into(), &ctl);
+        assert_eq!(app.selected_model.as_deref(), Some("nonexistent"));
+        app.handle(
+            AppEvent::Ctl(CtlEvent::SessionBound {
+                session_id: app.session_id.clone(),
+                notice: None,
+                model: Some("deepseek-flash".into()),
+                effort: None,
+            }),
+            &ctl,
+        );
+        assert_eq!(app.cfg.model, "deepseek-flash");
+        assert_eq!(app.selected_model, None);
+    }
+
+    #[test]
     fn slash_menu_offers_the_client_language_switch() {
         let (mut app, _ctl, _rx) = test_app();
         app.input.set("/lang".into());
@@ -8551,7 +8613,10 @@ mod mode_tests {
         app.locale = Locale::Zh;
         app.input.set("/effort ".into());
         let zh: Vec<String> = app.slash_matches().into_iter().map(|e| e.desc).collect();
-        assert_eq!(zh, ["关闭扩展推理", "高推理强度", "最高推理强度"]);
+        assert_eq!(
+            zh,
+            ["关闭扩展推理", "低推理强度", "高推理强度", "最高推理强度"]
+        );
 
         app.input.set("/theme ".into());
         let zh: Vec<String> = app.slash_matches().into_iter().map(|e| e.desc).collect();
